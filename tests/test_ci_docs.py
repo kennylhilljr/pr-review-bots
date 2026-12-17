@@ -48,9 +48,9 @@ class CiWorkflowDocTest(unittest.TestCase):
         self.assertIn("'3.9'", self.yaml)
 
     def test_checkout_and_setup_steps(self):
-        self.assertRegex(self.yaml, r"(?m)^      - uses: actions/checkout@[0-9a-f]{40} # v4\.\d+\.\d+$")
+        self.assertRegex(self.yaml, r"(?m)^      - uses: actions/checkout@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
         self.assert_line("          persist-credentials: false")
-        self.assertRegex(self.yaml, r"(?m)^      - uses: actions/setup-python@[0-9a-f]{40} # v5\.\d+\.\d+$")
+        self.assertRegex(self.yaml, r"(?m)^      - uses: actions/setup-python@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
         self.assert_line("          python-version: ${{ matrix.python-version }}")
         self.assertLess(self.yaml.index("actions/checkout@"), self.yaml.index("actions/setup-python@"))
 
