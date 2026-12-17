@@ -62,8 +62,8 @@ Reads such as `gh pr view` and `gh pr diff` always use your normal `gh` login. O
 | `gh` (GitHub CLI) | Yes | Every read and post goes through it. Log in with `gh auth login`. |
 | `openssl` | Yes | Signs the App login (RS256). |
 | macOS Keychain (`security`) | Recommended | Holds the App private keys. Other systems fall back to a mode-600 file in a mode-700 `~/.config/prbot/`. |
-| `claude` CLI | For Claude reviews | `prbot review` runs it read-only. |
-| `codex` CLI | For Codex reviews | `prbot review` runs it read-only, limited to the checkout by a permission profile (tested with 0.169). |
+| `claude` CLI | For Claude reviews | `prbot review` runs it read-only, with subagents allowed (tested with 2.1.345). |
+| `codex` CLI | For Codex reviews | `prbot review` runs it read-only, limited to the checkout by a permission profile, with `multi_agent_v2` subagents (tested with 0.178). |
 
 There are no third-party Python packages. The tests use the standard-library `unittest` runner.
 
@@ -197,7 +197,7 @@ Log: `~/Library/Logs/prbot-watch.log`. State: `~/.config/prbot/watch-state.json`
 `prbot watch` only runs while the Mac is awake. [`integrations/github-actions/backup-review.yml`](integrations/github-actions/backup-review.yml) is a GitHub Actions workflow that fills the gap:
 
 - Every 30 minutes it looks for open, non-draft PRs whose newest commit is at least 2 hours old and has no review, either from prbot ("Reviewed commit") or from an earlier backup run ("Backup review of commit").
-- It reviews up to 3 of them, one at a time, with the Claude Code GitHub Action. It uses the same prompt prbot uses, with only Read, Grep and Glob, and it may read only the PR's checkout and the diff. The posting step refuses to post a review that contains a private key, a GitHub token, an API key or a path to a dotfile or private folder in a home folder, and fails the job instead.
+- It reviews up to 3 of them, one at a time, with the Claude Code GitHub Action. It uses the same prompt prbot uses, less the line about subagents, with only Read, Grep and Glob, and it may read only the PR's checkout and the diff. The posting step refuses to post a review that contains a private key, a GitHub token, an API key or a path to a dotfile or private folder in a home folder, and fails the job instead.
 - It posts each review as `claude[bot]` through the Claude GitHub App, not as `claude-pr-gh[bot]`. That keeps the App's private key in the Keychain, off GitHub.
 
 This is a fallback: Claude also reviews PRs Claude wrote here, which prbot never does.
@@ -307,7 +307,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 - App private keys live in macOS Keychain, base64-encoded under service `prbot`. prbot hands the key to `security` on stdin, not in argv, and signs App tokens by piping the key to `openssl`, so the key is never in a process list or a temp file. When the Keychain has no item and a `<bot>.pem` file is used instead, prbot warns, and it warns again when that file can be read by the group or by everyone. Non-secret settings (App id, slug, owner) live in `~/.config/prbot/config.json`. Never commit either; `*.pem` is ignored.
 - Bot tokens last one hour, cover a single repository, and exist only in the environment of one `gh` process. prbot never prints or saves them, and it clears `GITHUB_TOKEN` before calling `gh` so a personal token cannot leak into a bot post.
 - Each App asks for the least it needs: read and write on pull requests and issues, read on contents and metadata. No webhooks.
-- Reviewing agents run read-only and can read only the repo checkout (or an empty temp folder when prbot runs outside one): Claude with only Read, Grep and Glob, no MCP servers, no settings files and deny rules for `~/.config`, `~/.ssh` and other key folders; Codex with a permission profile that reads the working folder and the system folders its tools need, and writes nothing. They return text; only prbot posts.
+- Reviewing agents run read-only and can read only the repo checkout (or an empty temp folder when prbot runs outside one): Claude with only Read, Grep and Glob, no MCP servers, no settings files and deny rules for `~/.config`, `~/.ssh` and other key folders; Codex with a permission profile that reads the working folder and the system folders its tools need, and writes nothing. Each may start subagents (Claude's Agent tool, Codex's `multi_agent_v2`) to check things in parallel; a subagent gets the same tools and limits as its parent and runs inside the same timeout. They return text; only prbot posts.
 - A PR's diff and AGENTS.md come from its author, so a planted instruction could ask the reviewer to quote a local file. Besides the read limits, prbot scans every review before posting for private key blocks, GitHub tokens, paths into private home folders and home folder paths; on a hit it posts nothing and fails that review.
 - Plain comments that are `@codex` triggers (the body starts with `@codex`, alone or followed by whitespace) stay on your account by default, because the Codex Cloud connector may ignore other bots. Set `"codex_triggers_as_bot": true` in `~/.config/prbot/config.json` once you've confirmed it responds to `claude-pr-gh`.
 

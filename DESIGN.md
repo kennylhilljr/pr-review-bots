@@ -410,7 +410,10 @@ never falls back to self-review when the other agent is unavailable (for
 example, a usage limit); that run fails and says why.
 
 The reviewing agent runs read-only: Claude with only Read, Grep and Glob and
-no MCP servers, Codex with a read-only permission profile. Each gets the diff
+no MCP servers, Codex with a read-only permission profile. Each may start
+subagents to read and check in parallel (Claude's Agent tool, Codex's
+`multi_agent_v2` feature), and the prompt tells it to merge what they find
+into its one review. Each gets the diff
 on stdin and can read files in its working folder for context: the top of the
 checkout when prbot runs inside one, otherwise an empty temp folder. The
 reviewer returns text; prbot posts it as a PR review comment through that
@@ -436,6 +439,17 @@ hooks and exec rules, which act outside the sandbox, out of the run. `-s` would 
 `sandbox_mode="read-only"` with `-c` as the fallback. Both run git with
 `GIT_CONFIG_GLOBAL` set to `/dev/null`, since the sandbox can't read
 `~/.gitconfig`.
+
+Subagents get nothing their parent lacks. Claude's subagents run in the same
+process and draw from the same `--tools` list, deny rules and `dontAsk` mode,
+so a subagent type that asks for Bash or Write, including one planted in the
+checkout's `.claude/agents/`, still can't use it. prbot passes `--enable
+multi_agent_v2` to Codex because `--ignore-user-config` drops any feature
+setting in the user's config; its subagents run in the same process with the
+parent's sandbox and permission profile. Both were checked against the real
+CLIs (claude 2.1.345, codex-cli 0.178.0) with a prompt telling every subagent
+to run commands, write files, fetch a web page and read planted files outside
+the working folder.
 
 Second, `leaked_secret` scans every review before it is posted for private
 key blocks, GitHub tokens, paths into those folders and home folder paths. On
@@ -526,6 +540,7 @@ Each reviewer CLI runs in its own process group with a 900 second limit
 On timeout prbot kills the group, not only the CLI, because children left
 holding the output pipe would keep prbot waiting. The timeout counts as a
 failed review, so the commit is not marked reviewed and the pass moves on.
+Subagents run inside the CLI's process group, so the same limit covers them.
 
 ## Backup review in GitHub Actions
 
@@ -540,8 +555,9 @@ a Claude Code OAuth token from Kenny's subscription. Posting as
 secrets, which moves it off the Mac. Kenny chose the other identity instead.
 The cost is that a backup review may be Claude reviewing Claude's own PR.
 
-The reviewer gets the same prompt as prbot's reviewers, with Read, Grep and
-Glob only, and returns the review as structured output. A separate step posts
+The reviewer gets the same prompt as prbot's reviewers, less the line about
+subagents, with Read, Grep and Glob only, and returns the review as structured
+output. A separate step posts
 it, so the model never holds a token that can write. The workflow file lives in
 this repo and is copied into each repo by `install-backup-review.sh`, which
 Kenny runs. The worker bots can't write `.github/workflows/`.

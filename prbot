@@ -2196,6 +2196,8 @@ Report a finding only when you are at least 80% sure it is real after reading th
 For each finding give a priority (P1 breaks something, P2 likely bug, P3 minor), the file and line, what goes wrong with a concrete input, and the fix. Use the labels P1, P2 and P3 only to label findings: prbot counts them to decide whether the review needs attention.
 If you find nothing worth reporting, say so in one sentence.
 
+You may hand independent reads and checks to subagents so they run in parallel. Merge what they find into this one review, in the format above.
+
 Reply with the review text only, in GitHub Markdown, ready to post. Do not post anything yourself, edit files, or run commands that change state."""
 
 
@@ -2253,6 +2255,9 @@ def run_reviewer_cli(reviewer, cmd, diff, cwd=None):
 PRIVATE_HOME_DIRS = (".config", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".git-credentials",
                      "Library/Keychains")
 PRIVATE_HOME_FILES = (".netrc", ".git-credentials")
+# Agent starts subagents in the same process. They get only the tools in --tools, the deny rules and the dontAsk
+# mode of the parent run, and count against its timeout.
+CLAUDE_TOOLS = "Read,Grep,Glob,Agent"
 # Claude Code applies Read(path) deny rules to every file-reading tool, Grep and Glob included.
 CLAUDE_DENIED = " ".join(f"Read(~/{d}{'' if d in PRIVATE_HOME_FILES else '/**'})" for d in PRIVATE_HOME_DIRS)
 CODEX_PROFILE = "prbot_review"
@@ -2264,7 +2269,9 @@ CODEX_READABLE = {":minimal": "read", ":workspace_roots": "read",
                      for d in ("bin", "Cellar", "opt", "lib", "libexec", "share")}}
 # --ignore-user-config drops the user's MCP servers, hooks and other settings, which run outside the sandbox (login
 # still comes from CODEX_HOME); --ignore-rules drops execpolicy rules that could let a command skip it.
-CODEX_SANDBOX = ["--ignore-user-config", "--ignore-rules", "-c", 'sandbox_mode="read-only"', "-c", f'default_permissions="{CODEX_PROFILE}"',
+# multi_agent_v2 lets the reviewer start subagents. They run in the same process with the parent's sandbox and
+# permission profile, and count against its timeout.
+CODEX_SANDBOX = ["--ignore-user-config", "--ignore-rules", "--enable", "multi_agent_v2", "-c", 'sandbox_mode="read-only"', "-c", f'default_permissions="{CODEX_PROFILE}"',
                  "-c", f"permissions.{CODEX_PROFILE}.filesystem={{"
                  + ",".join(f'"{k}"="{v}"' for k, v in CODEX_READABLE.items()) + "}"]
 
@@ -2300,7 +2307,7 @@ def run_review(reviewer, pr, diff, cwd):
     prompt = REVIEW_PROMPT.format(url=pr["url"], title=pr["title"])
     if reviewer == "claude":
         cmd = ["claude", "-p", prompt, "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
-               "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob",
+               "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
                "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch " + CLAUDE_DENIED]
         code, out, err = run_reviewer_cli(reviewer, cmd, diff, cwd)
         stdout = out
