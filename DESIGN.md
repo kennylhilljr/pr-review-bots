@@ -409,8 +409,11 @@ and exits with code 3, telling the agent to ask Kenny. It never guesses, and it
 never falls back to self-review when the other agent is unavailable (for
 example, a usage limit); that run fails and says why.
 
-The reviewing agent runs read-only: Claude with only Read, Grep and Glob and
-no MCP servers, Codex with a read-only permission profile. Each gets the diff
+The reviewing agent runs read-only: Claude with only Read, Grep, Glob and
+Agent and no MCP servers, Codex with a read-only permission profile. Each may start
+subagents to read and check in parallel (Claude's Agent tool, Codex's
+`multi_agent_v2` feature), and the prompt tells it to merge what they find
+into its one review. Each gets the diff
 on stdin and can read files in its working folder for context: the top of the
 checkout when prbot runs inside one, otherwise an empty temp folder. The
 reviewer returns text; prbot posts it as a PR review comment through that
@@ -437,6 +440,25 @@ hooks and exec rules, which act outside the sandbox, out of the run. `-s` would 
 `GIT_CONFIG_GLOBAL` set to `/dev/null`, since the sandbox can't read
 `~/.gitconfig`.
 
+Subagents get nothing their parent lacks. Claude's subagents run in the same
+process under the same deny rules and `dontAsk` mode, and get only the tools
+in `--tools` that their type asks for: a type that lists Edit or Bash just
+loses them. With `--setting-sources ""` neither the user's agents nor the
+checkout's `.claude/agents/` are loaded, so only the built-in types can run.
+prbot passes `--enable multi_agent_v2` to Codex so the run asks for the
+current subagent tools by name, since `--ignore-user-config` skips the user's
+feature settings. Its subagents run in the same process with the parent's
+sandbox and permission profile; `spawn_agent` takes no sandbox, approval or
+config field, and the checkout's `.codex/config.toml` is not loaded because
+the project is untrusted. `codex exec` turns down every request to run outside
+the sandbox. `spawn_agent` copies the parent's conversation by default, which
+an `--ephemeral` run has not saved, so that spawn fails: prbot adds a line to
+Codex's prompt asking for `fork_turns="none"`, and the shared prompt tells the
+reviewer to give each subagent the context it needs. Both were checked against
+the real CLIs (claude 2.1.345, codex-cli 0.178.0) with a prompt telling every
+subagent to run commands, write files, fetch a web page and read planted files
+outside the working folder.
+
 Second, `leaked_secret` scans every review before it is posted for private
 key blocks, GitHub tokens, paths into those folders and home folder paths. On
 a hit prbot posts nothing and the review fails without repeating what it
@@ -444,7 +466,8 @@ found; a failed reviewer's output is withheld from the log the same way. The
 watcher retries the review like any failed one, and the PR needs a review by
 hand.
 
-Both agents get the same prompt. It works through the checks that the
+Both agents get the same prompt (Codex also gets a note on starting subagents
+in its `--ephemeral` run). It works through the checks that the
 `pr-review-toolkit` Claude Code plugin splits across separate agents: the
 repo's own AGENTS.md and CLAUDE.md rules, behavior and edge cases, silent
 failures, error messages, security, test quality, and comments that no longer
@@ -526,6 +549,7 @@ Each reviewer CLI runs in its own process group with a 900 second limit
 On timeout prbot kills the group, not only the CLI, because children left
 holding the output pipe would keep prbot waiting. The timeout counts as a
 failed review, so the commit is not marked reviewed and the pass moves on.
+Subagents run inside the CLI's process group, so the same limit covers them.
 
 ## Backup review in GitHub Actions
 
@@ -540,8 +564,9 @@ a Claude Code OAuth token from Kenny's subscription. Posting as
 secrets, which moves it off the Mac. Kenny chose the other identity instead.
 The cost is that a backup review may be Claude reviewing Claude's own PR.
 
-The reviewer gets the same prompt as prbot's reviewers, with Read, Grep and
-Glob only, and returns the review as structured output. A separate step posts
+The reviewer gets the same prompt as prbot's reviewers, less the line about
+subagents, with Read, Grep and Glob only, and returns the review as structured
+output. A separate step posts
 it, so the model never holds a token that can write. The workflow file lives in
 this repo and is copied into each repo by `install-backup-review.sh`, which
 Kenny runs. The worker bots can't write `.github/workflows/`.

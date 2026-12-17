@@ -3003,7 +3003,8 @@ class ReviewTimeout(unittest.TestCase):
 
 
 class ReviewPrompt(unittest.TestCase):
-    """Both reviewer CLIs get the same full prompt, so Codex reviews are as thorough as Claude's."""
+    """Both reviewer CLIs get the same full prompt, so Codex reviews are as thorough as Claude's. Codex also gets a
+    note on starting subagents in its --ephemeral run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -3030,7 +3031,8 @@ class ReviewPrompt(unittest.TestCase):
             self.assertEqual(prbot.run_review(reviewer, self.pr, "diff", self.tmp.name), "Nothing worth reporting.")
             args = json.loads(Path(self.tmp.name, reviewer + ".args").read_text())
             prompts[reviewer] = next(a for a in args if a.startswith("You are reviewing"))
-        self.assertEqual(prompts["claude"], prompts["codex"])
+        # the same review prompt; Codex alone gets a note on how its --ephemeral run can start subagents
+        self.assertEqual(prompts["claude"] + prbot.CODEX_SUBAGENT_NOTE, prompts["codex"])
         prompt = prompts["claude"]
         self.assertIn('pull request https://github.com/o/r/pull/2: "Fix {braces} in titles"', prompt)
         for check in ("AGENTS.md", "Silent failures:", "Error messages:", "Security:", "Tests:", "Comments and docs:",
@@ -3136,6 +3138,20 @@ class ReviewLeak(unittest.TestCase):
         self.assertIn("--ignore-rules", args)
         self.assertEqual(args[args.index("-C") + 1], self.tmp.name)
 
+    def test_codex_may_start_subagents_inside_the_same_sandbox(self):
+        self.review("codex", "ok")
+        args = json.loads(Path(self.tmp.name, "codex.args").read_text())
+        features = [args[i + 1] for i, a in enumerate(args) if a == "--enable"]
+        self.assertEqual(features, ["multi_agent_v2"])
+        self.assertNotIn("--disable", args)
+        # the subagents share the run's sandbox flags: nothing passed per agent loosens them
+        configs = [args[i + 1] for i, a in enumerate(args) if a == "-c"]
+        self.assertEqual([c.split("=", 1)[0] for c in configs],
+                         ["sandbox_mode", "default_permissions", "permissions.prbot_review.filesystem"])
+        for loose in ("--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--approve-for-me", "-p",
+                      "--profile"):
+            self.assertNotIn(loose, args)
+
     def test_reviewers_skip_the_users_git_config(self):
         for name in ("claude", "codex"):
             fake = Path(self.tmp.name, name)
@@ -3182,7 +3198,11 @@ class ReviewLeak(unittest.TestCase):
         args = json.loads(Path(self.tmp.name, "claude.args").read_text())
         # no allow rule: dontAsk mode then allows reads in the working folder only
         self.assertNotIn("--allowedTools", args)
-        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob")
+        # read tools, plus Agent for subagents, which get no more than these tools and the same deny rules
+        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob,Agent")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        self.assertNotIn("--agents", args)  # no agent definitions of prbot's own that could name other tools
+        self.assertNotIn("--dangerously-skip-permissions", args)
         # no settings files, so a checkout's .claude/settings.json can't add an allow rule
         self.assertEqual(args[args.index("--setting-sources") + 1], "")
         denied = args[args.index("--disallowedTools") + 1].split()
@@ -3190,6 +3210,27 @@ class ReviewLeak(unittest.TestCase):
         for rule in ("Read(~/.config/**)", "Read(~/.ssh/**)", "Read(~/.gnupg/**)", "Read(~/.aws/**)",
                      "Read(~/.netrc)", "Read(~/Library/Keychains/**)", "Bash", "WebFetch"):
             self.assertIn(rule, denied)
+        for tool in ("Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"):
+            self.assertIn(tool, denied)
+
+    def test_reviewers_are_told_to_merge_subagent_findings(self):
+        for name in ("claude", "codex"):
+            with self.subTest(reviewer=name):
+                self.review(name, "ok")
+                args = json.loads(Path(self.tmp.name, f"{name}.args").read_text())
+                prompt = args[args.index("-p") + 1] if name == "claude" else args[-1]
+                self.assertIn("subagents so they run in parallel", prompt)
+                # codex's --ephemeral run can't fork its conversation into a subagent
+                self.assertIn("Give each one the context it needs in its task", prompt)
+                self.assertIn("Merge what they find into this one review, in the format above.", prompt)
+                # the line comes before the closing rule, so the reply stays one review in the same format
+                self.assertLess(prompt.index("subagents"), prompt.index("Reply with the review text only"))
+                # spawn_agent's default fork_turns="all" fails in an --ephemeral codex run
+                if name == "codex":
+                    self.assertIn("--ephemeral", args)
+                    self.assertIn('pass fork_turns="none"', prompt)
+                else:
+                    self.assertNotIn("fork_turns", prompt)
 
 
 # a third-party action pinned to a full commit SHA, with the release it came from as a comment
