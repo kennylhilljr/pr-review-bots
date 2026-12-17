@@ -3003,7 +3003,8 @@ class ReviewTimeout(unittest.TestCase):
 
 
 class ReviewPrompt(unittest.TestCase):
-    """Both reviewer CLIs get the same full prompt, so Codex reviews are as thorough as Claude's."""
+    """Both reviewer CLIs get the same full prompt, so Codex reviews are as thorough as Claude's. Codex also gets a
+    note on starting subagents in its --ephemeral run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

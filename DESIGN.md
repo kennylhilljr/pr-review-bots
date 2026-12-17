@@ -409,8 +409,8 @@ and exits with code 3, telling the agent to ask Kenny. It never guesses, and it
 never falls back to self-review when the other agent is unavailable (for
 example, a usage limit); that run fails and says why.
 
-The reviewing agent runs read-only: Claude with only Read, Grep and Glob and
-no MCP servers, Codex with a read-only permission profile. Each may start
+The reviewing agent runs read-only: Claude with only Read, Grep, Glob and
+Agent and no MCP servers, Codex with a read-only permission profile. Each may start
 subagents to read and check in parallel (Claude's Agent tool, Codex's
 `multi_agent_v2` feature), and the prompt tells it to merge what they find
 into its one review. Each gets the diff
@@ -466,7 +466,8 @@ found; a failed reviewer's output is withheld from the log the same way. The
 watcher retries the review like any failed one, and the PR needs a review by
 hand.
 
-Both agents get the same prompt. It works through the checks that the
+Both agents get the same prompt (Codex also gets a note on starting subagents
+in its `--ephemeral` run). It works through the checks that the
 `pr-review-toolkit` Claude Code plugin splits across separate agents: the
 repo's own AGENTS.md and CLAUDE.md rules, behavior and edge cases, silent
 failures, error messages, security, test quality, and comments that no longer
