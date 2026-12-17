@@ -441,15 +441,21 @@ hooks and exec rules, which act outside the sandbox, out of the run. `-s` would 
 `~/.gitconfig`.
 
 Subagents get nothing their parent lacks. Claude's subagents run in the same
-process and draw from the same `--tools` list, deny rules and `dontAsk` mode,
-so a subagent type that asks for Bash or Write, including one planted in the
-checkout's `.claude/agents/`, still can't use it. prbot passes `--enable
-multi_agent_v2` to Codex because `--ignore-user-config` drops any feature
-setting in the user's config; its subagents run in the same process with the
-parent's sandbox and permission profile. Both were checked against the real
-CLIs (claude 2.1.345, codex-cli 0.178.0) with a prompt telling every subagent
-to run commands, write files, fetch a web page and read planted files outside
-the working folder.
+process under the same deny rules and `dontAsk` mode, and get only the tools
+in `--tools` that their type asks for: a type that lists Edit or Bash just
+loses them. With `--setting-sources ""` neither the user's agents nor the
+checkout's `.claude/agents/` are loaded, so only the built-in types can run.
+prbot passes `--enable multi_agent_v2` to Codex so the run asks for the
+current subagent tools by name, since `--ignore-user-config` skips the user's
+feature settings. Its subagents run in the same process with the parent's
+sandbox and permission profile; `spawn_agent` takes no sandbox, approval or
+config field, and the checkout's `.codex/config.toml` is not loaded because
+the project is untrusted. `codex exec` turns down every request to run outside
+the sandbox. With `--ephemeral` a subagent can't copy the parent's
+conversation, so the prompt tells the reviewer to give each subagent the
+context it needs. Both were checked against the real CLIs (claude 2.1.345,
+codex-cli 0.178.0) with a prompt telling every subagent to run commands, write
+files, fetch a web page and read planted files outside the working folder.
 
 Second, `leaked_secret` scans every review before it is posted for private
 key blocks, GitHub tokens, paths into those folders and home folder paths. On

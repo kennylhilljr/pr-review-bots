@@ -2196,7 +2196,7 @@ Report a finding only when you are at least 80% sure it is real after reading th
 For each finding give a priority (P1 breaks something, P2 likely bug, P3 minor), the file and line, what goes wrong with a concrete input, and the fix. Use the labels P1, P2 and P3 only to label findings: prbot counts them to decide whether the review needs attention.
 If you find nothing worth reporting, say so in one sentence.
 
-You may hand independent reads and checks to subagents so they run in parallel. Merge what they find into this one review, in the format above.
+You may hand independent reads and checks to subagents so they run in parallel. Give each one the context it needs in its task, since it may not see this conversation. Merge what they find into this one review, in the format above.
 
 Reply with the review text only, in GitHub Markdown, ready to post. Do not post anything yourself, edit files, or run commands that change state."""
 
@@ -2269,8 +2269,9 @@ CODEX_READABLE = {":minimal": "read", ":workspace_roots": "read",
                      for d in ("bin", "Cellar", "opt", "lib", "libexec", "share")}}
 # --ignore-user-config drops the user's MCP servers, hooks and other settings, which run outside the sandbox (login
 # still comes from CODEX_HOME); --ignore-rules drops execpolicy rules that could let a command skip it.
-# multi_agent_v2 lets the reviewer start subagents. They run in the same process with the parent's sandbox and
-# permission profile, and count against its timeout.
+# --enable multi_agent_v2 asks for Codex's current subagent tools by name rather than leaving the choice to the model
+# and the user's config, which --ignore-user-config skips. Subagents run in the same process with the parent's sandbox
+# and permission profile (spawn_agent takes no sandbox or config field), and count against its timeout.
 CODEX_SANDBOX = ["--ignore-user-config", "--ignore-rules", "--enable", "multi_agent_v2", "-c", 'sandbox_mode="read-only"', "-c", f'default_permissions="{CODEX_PROFILE}"',
                  "-c", f"permissions.{CODEX_PROFILE}.filesystem={{"
                  + ",".join(f'"{k}"="{v}"' for k, v in CODEX_READABLE.items()) + "}"]

@@ -3218,6 +3218,8 @@ class ReviewLeak(unittest.TestCase):
                 args = json.loads(Path(self.tmp.name, f"{name}.args").read_text())
                 prompt = args[args.index("-p") + 1] if name == "claude" else args[-1]
                 self.assertIn("subagents so they run in parallel", prompt)
+                # codex's --ephemeral run can't fork its conversation into a subagent
+                self.assertIn("Give each one the context it needs in its task", prompt)
                 self.assertIn("Merge what they find into this one review, in the format above.", prompt)
                 # the line comes before the closing rule, so the reply stays one review in the same format
                 self.assertLess(prompt.index("subagents"), prompt.index("Reply with the review text only"))
