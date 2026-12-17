@@ -3262,7 +3262,7 @@ class BackupReviewWorkflow(unittest.TestCase):
 
     @staticmethod
     def action_sdk_options(claude_args):
-        """What the pinned claude-code-action (469588f, base-action/src/parse-sdk-options.ts and
+        """What the pinned claude-code-action (bbf0250, base-action/src/parse-sdk-options.ts and
         src/modes/agent/index.ts) makes of claude_args: agent mode puts `--permission-mode auto` first, the args are
         split like a shell, --allowedTools, --disallowedTools and --add-dir collect every value up to the next flag
         and the first two are split on commas, a flag with an empty or no value becomes a bare flag, the last value
