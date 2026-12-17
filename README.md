@@ -209,9 +209,9 @@ To install it, run this from your own shell, not an agent's:
 3. Run `integrations/github-actions/install-backup-review.sh`. It asks for the token once, without echo, sets the `CLAUDE_CODE_OAUTH_TOKEN` secret on each repo, and opens a PR on each one that adds `.github/workflows/backup-review.yml`, labeled `review:codex`. Pass `owner/repo` arguments to pick the repos; by default it covers the six repos the worker bots code in.
 4. Merge the PRs, then run **Backup review** once from each repo's Actions tab.
 
-The workflow pins each action to a full commit SHA, with the release as a comment (`actions/checkout@<sha> # v4.4.0`), because a moved tag would change every installed copy at once. A test fails if a `uses:` line in `backup-review.yml` is not pinned this way. To move to a newer release:
+The workflow pins each action to a full commit SHA, with the release as a comment (`actions/checkout@<sha> # v7.0.1`), because a moved tag would change every installed copy at once. A test fails if a `uses:` line in `backup-review.yml` is not pinned this way. To move to a newer release:
 
-1. Look up the commit of the release tag: `gh api repos/actions/checkout/commits/v4.4.0 --jq .sha`. This also works for annotated tags such as `anthropics/claude-code-action`'s.
+1. Look up the commit of the release tag: `gh api repos/actions/checkout/commits/v7.0.1 --jq .sha`. This also works for annotated tags such as `anthropics/claude-code-action`'s.
 2. Read the release notes and the diff from the pinned commit, then put the new SHA and version comment in `backup-review.yml` and open a PR here.
 3. After it merges, run `install-backup-review.sh` again. For each repo whose copy differs it opens a PR that updates `.github/workflows/backup-review.yml`; repos already up to date are skipped.
 
