@@ -3030,7 +3030,8 @@ class ReviewPrompt(unittest.TestCase):
             self.assertEqual(prbot.run_review(reviewer, self.pr, "diff", self.tmp.name), "Nothing worth reporting.")
             args = json.loads(Path(self.tmp.name, reviewer + ".args").read_text())
             prompts[reviewer] = next(a for a in args if a.startswith("You are reviewing"))
-        self.assertEqual(prompts["claude"], prompts["codex"])
+        # the same review prompt; Codex alone gets a note on how its --ephemeral run can start subagents
+        self.assertEqual(prompts["claude"] + prbot.CODEX_SUBAGENT_NOTE, prompts["codex"])
         prompt = prompts["claude"]
         self.assertIn('pull request https://github.com/o/r/pull/2: "Fix {braces} in titles"', prompt)
         for check in ("AGENTS.md", "Silent failures:", "Error messages:", "Security:", "Tests:", "Comments and docs:",
