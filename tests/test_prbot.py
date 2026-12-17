@@ -3223,6 +3223,12 @@ class ReviewLeak(unittest.TestCase):
                 self.assertIn("Merge what they find into this one review, in the format above.", prompt)
                 # the line comes before the closing rule, so the reply stays one review in the same format
                 self.assertLess(prompt.index("subagents"), prompt.index("Reply with the review text only"))
+                # spawn_agent's default fork_turns="all" fails in an --ephemeral codex run
+                if name == "codex":
+                    self.assertIn("--ephemeral", args)
+                    self.assertIn('pass fork_turns="none"', prompt)
+                else:
+                    self.assertNotIn("fork_turns", prompt)
 
 
 # a third-party action pinned to a full commit SHA, with the release it came from as a comment

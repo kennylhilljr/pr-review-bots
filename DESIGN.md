@@ -451,11 +451,13 @@ feature settings. Its subagents run in the same process with the parent's
 sandbox and permission profile; `spawn_agent` takes no sandbox, approval or
 config field, and the checkout's `.codex/config.toml` is not loaded because
 the project is untrusted. `codex exec` turns down every request to run outside
-the sandbox. With `--ephemeral` a subagent can't copy the parent's
-conversation, so the prompt tells the reviewer to give each subagent the
-context it needs. Both were checked against the real CLIs (claude 2.1.345,
-codex-cli 0.178.0) with a prompt telling every subagent to run commands, write
-files, fetch a web page and read planted files outside the working folder.
+the sandbox. `spawn_agent` copies the parent's conversation by default, which
+an `--ephemeral` run has not saved, so that spawn fails: prbot adds a line to
+Codex's prompt asking for `fork_turns="none"`, and the shared prompt tells the
+reviewer to give each subagent the context it needs. Both were checked against
+the real CLIs (claude 2.1.345, codex-cli 0.178.0) with a prompt telling every
+subagent to run commands, write files, fetch a web page and read planted files
+outside the working folder.
 
 Second, `leaked_secret` scans every review before it is posted for private
 key blocks, GitHub tokens, paths into those folders and home folder paths. On

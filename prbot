@@ -2276,6 +2276,10 @@ CODEX_SANDBOX = ["--ignore-user-config", "--ignore-rules", "--enable", "multi_ag
                  "-c", f"permissions.{CODEX_PROFILE}.filesystem={{"
                  + ",".join(f'"{k}"="{v}"' for k, v in CODEX_READABLE.items()) + "}"]
 
+# spawn_agent forks the whole conversation by default, which an --ephemeral run has not saved, so that spawn fails.
+CODEX_SUBAGENT_NOTE = ('\n\nWhen you start a subagent with spawn_agent, pass fork_turns="none": this run keeps no '
+                       'history for it to copy.')
+
 # What a review may never contain. The diff and the repo's AGENTS.md come from the PR author, so a planted
 # instruction can ask the reviewer to quote a local file; prbot refuses to post a review that looks like one did.
 LEAK_PATTERNS = [
@@ -2317,7 +2321,7 @@ def run_review(reviewer, pr, diff, cwd):
         os.close(fd)
         try:
             cmd = ["codex", "exec", *CODEX_SANDBOX, "--skip-git-repo-check", "--ephemeral", "-C", cwd,
-                   "-o", outfile, prompt]
+                   "-o", outfile, prompt + CODEX_SUBAGENT_NOTE]
             code, stdout, err = run_reviewer_cli(reviewer, cmd, diff)
             out = Path(outfile).read_text()
         finally:
