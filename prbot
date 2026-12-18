@@ -2308,10 +2308,84 @@ def leaked_secret(text):
     return None
 
 
+# Claude Code moves to another model when its safety checks refuse a response, and a subagent can run on another
+# model too, so the review may not come from the model the run started on. prbot runs Claude with stream-json output
+# and reads which models answered. Every message below is fixed text: the stream comes from a run the PR author can
+# steer, so no part of it is repeated in a log line.
+CLAUDE_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,79}$")
+CLAUDE_SYNTHETIC_MODEL = "<synthetic>"   # the model name Claude Code puts on messages it makes up itself
+CLAUDE_STREAM_UNREADABLE = "claude review failed: its stream-json output could not be read"
+
+
+def _claude_model(name):
+    if not isinstance(name, str) or not CLAUDE_MODEL_NAME.fullmatch(name) or leaked_secret(name) is not None:
+        die("claude review failed: it reported an unexpected model name")
+    return name
+
+
+def claude_stream_review(stdout):
+    """(review text, model the run started on, sorted other models that answered) from Claude's stream-json
+    output. Models that answered come from assistant events, subagents' included, and from the result's
+    modelUsage. Dies with a fixed message when the output is malformed, names no model, or ends in an error."""
+    started, result, used = None, None, set()
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            die(CLAUDE_STREAM_UNREADABLE)
+        if not isinstance(event, dict) or not isinstance(event.get("type", ""), str):
+            die(CLAUDE_STREAM_UNREADABLE)
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            if not isinstance(event.get("model"), str):
+                die(CLAUDE_STREAM_UNREADABLE)
+            if started is None:
+                started = event["model"]
+        elif kind == "assistant":
+            message = event.get("message")
+            if not isinstance(message, dict) or not isinstance(message.get("model"), str):
+                die(CLAUDE_STREAM_UNREADABLE)
+            used.add(message["model"])
+        elif kind == "result":
+            usage = event.get("modelUsage", {})
+            if (not isinstance(event.get("result"), str) or not isinstance(event.get("is_error"), bool)
+                    or not isinstance(event.get("subtype"), str) or not isinstance(usage, dict)
+                    or not all(isinstance(k, str) for k in usage)):
+                die(CLAUDE_STREAM_UNREADABLE)
+            result = event
+            used.update(usage)
+    used.discard(CLAUDE_SYNTHETIC_MODEL)
+    for name in used:
+        _claude_model(name)
+    if started is not None:
+        _claude_model(started)
+    if started is None:
+        die("claude review failed: its output did not say which model it started on")
+    if result is None:
+        die("claude review failed: its output had no result")
+    if result["is_error"] or result["subtype"] != "success":
+        die("claude review failed: the run ended in an error")
+    if not used:
+        die("claude review failed: its output did not say which model answered")
+    return result["result"], started, sorted(used - {started})
+
+
+def model_fallback_note(started, others):
+    """The line a review carries when some other model answered. It names no finding level, so count_findings
+    does not count it."""
+    answerers = ", ".join(f"`{m}`" for m in others)
+    return (f"> **Model check:** Claude Code started this review on `{started}` but parts of it came from "
+            f"{answerers}. Claude Code moves to another model when its safety checks refuse a response, and some "
+            f"subagents run on another model, so this may not be the requested model's review.")
+
+
 def run_review(reviewer, pr, diff, cwd):
+    """(review text, model check line or None)."""
     prompt = REVIEW_PROMPT.format(url=pr["url"], title=pr["title"])
     if reviewer == "claude":
-        cmd = ["claude", "-p", prompt, "--output-format", "text", "--no-session-persistence", "--strict-mcp-config",
+        cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config",
                "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
                "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch " + CLAUDE_DENIED]
         code, out, err = run_reviewer_cli(reviewer, cmd, diff, cwd)
@@ -2331,16 +2405,26 @@ def run_review(reviewer, pr, diff, cwd):
         if leaked_secret(detail):  # the watcher's log is a file on disk; keep secrets out of it
             detail = f"[output withheld: it contains {leaked_secret(detail)}]"
         die(f"{reviewer} review failed (exit {code}): {detail}")
-    leak = leaked_secret(out)
+    text, note = out, None
+    if reviewer == "claude":
+        # The raw stream holds tool output, so only the result text and the model check line are checked and posted.
+        text, started, others = claude_stream_review(out)
+        if not text.strip():
+            die("claude review failed: its result was empty")
+        note = model_fallback_note(started, others) if others else None
+    leak = leaked_secret(text)
     if leak:
         die(f"{reviewer} review not posted: it contains {leak}, which may be a local file leaked through a prompt "
             f"injection in the PR; review this PR by hand")
-    return out.strip()
+    if note is not None and leaked_secret(note) is not None:
+        die(f"{reviewer} review not posted: its model check line contains {leaked_secret(note)}; review this PR by hand")
+    return text.strip(), note
 
 
-def review_body(reviewer, reason, pr, text):
+def review_body(reviewer, reason, pr, text, model_note=None):
     slug = load_config().get(reviewer, {}).get("slug", reviewer)
-    return (f"### {reviewer.capitalize()} review\n\n_{reason[0].upper() + reason[1:]}._\n\n{text}\n\n"
+    note = f"{model_note}\n\n" if model_note else ""
+    return (f"### {reviewer.capitalize()} review\n\n_{reason[0].upper() + reason[1:]}._\n\n{text}\n\n{note}"
             f"<sub>Reviewed commit `{pr['headRefOid'][:10]}` · posted by {slug}[bot]</sub>\n")
 
 
@@ -2408,7 +2492,8 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None):
 def _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo):
     for reviewer in reviewers:
         login = bot_config(reviewer).get("slug") or f"{reviewer}-pr-gh"  # fails here if the bot is not registered
-        body = review_body(reviewer, reason, pr, run_review(reviewer, pr, diff, cwd))
+        text, note = run_review(reviewer, pr, diff, cwd)
+        body = review_body(reviewer, reason, pr, text, note)
         if mode == "dry-run":
             print(body)
             continue
