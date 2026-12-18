@@ -3426,6 +3426,22 @@ class ReviewModelFallback(unittest.TestCase):
         self.assertLess(body.index("Model check"), body.index("<sub>Reviewed commit"))
         self.assertEqual(events, [])   # no P1 or P2 findings
 
+    def test_a_model_named_like_a_finding_is_not_counted(self):
+        import io
+        self.stream.write_text(claude_stream("Nothing worth reporting.", assistant=("claude-opus-5-5", "P1")))
+        events = []
+        done = subprocess.CompletedProcess([], 0, stdout="https://github.com/o/r/pull/20#r1\n", stderr="")
+        with mock.patch.object(prbot, "bot_config", lambda b: {"slug": "claude-pr-gh"}), \
+             mock.patch.object(prbot, "load_config", lambda: {}), \
+             mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
+             mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
+             mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append(r) or True), \
+             mock.patch.object(prbot.subprocess, "run", lambda *a, **k: done), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(prbot._post_reviews(["claude"], "test", self.pr, "diff", self.tmp.name, "post", "20",
+                                                 "o/r"), 0)
+        self.assertEqual(events, [])
+
 
 class BackupReviewWorkflow(unittest.TestCase):
     """The GitHub Actions backup reviewer must ask for the same review as prbot."""

@@ -2385,8 +2385,8 @@ def run_review(reviewer, pr, diff, cwd):
     """(review text, model check line or None)."""
     prompt = REVIEW_PROMPT.format(url=pr["url"], title=pr["title"])
     if reviewer == "claude":
-        cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config",
-               "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
+        cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+               "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
                "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch " + CLAUDE_DENIED]
         code, out, err = run_reviewer_cli(reviewer, cmd, diff, cwd)
         stdout = out
@@ -2417,7 +2417,8 @@ def run_review(reviewer, pr, diff, cwd):
         die(f"{reviewer} review not posted: it contains {leak}, which may be a local file leaked through a prompt "
             f"injection in the PR; review this PR by hand")
     if note is not None and leaked_secret(note) is not None:
-        die(f"{reviewer} review not posted: its model check line contains {leaked_secret(note)}; review this PR by hand")
+        die(f"{reviewer} review not posted: its model check line contains {leaked_secret(note)}; "
+            "review this PR by hand")
     return text.strip(), note
 
 
@@ -2511,7 +2512,7 @@ def _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo):
             die(f"posting the {reviewer} review failed: {r.stderr.strip()[:300]}")
         url = r.stdout.strip() or pr["url"]
         print(f"posted {reviewer} review: {url}")
-        findings = count_findings(body)
+        findings = count_findings(text)   # model names in the model check line are not findings
         if findings:
             openclaw_attention(f"[{login}] review findings: {repo}#{pr['number']}",
                                {"url": url, "title": pr["title"], "reviewer": f"{reviewer}-pr-gh",
