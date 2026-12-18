@@ -1929,6 +1929,7 @@ class Watch(unittest.TestCase):
         prbot.gh_read = self.fake_gh
         self.reviews = {3: [["codex-pr-gh[bot]", "### Codex review\n<sub>Reviewed commit `" + "c" * 10 + "` · posted</sub>"]]}
         self.runs, self.reviews_fail = [], False  # not self.fail, which would hide TestCase.fail
+        self.listed_fields, self.calls = [], []
 
         def fake_review(n, repo, mode, only):
             self.runs.append((int(n), only[0]))
@@ -1943,7 +1944,10 @@ class Watch(unittest.TestCase):
 
     def fake_gh(self, args):
         if args[:2] == ["pr", "list"]:
-            return json.dumps([{"number": n, "isDraft": n == 1, "headRefOid": s} for n, s in self.SHA.items()])
+            self.listed_fields.append(args[args.index("--json") + 1])
+            return json.dumps([{"number": n, "isDraft": n == 1, "headRefOid": s, "labels": self.VIEW[n]["labels"]}
+                               for n, s in self.SHA.items()])
+        self.calls.append(args)
         if args[:2] == ["pr", "view"]:
             return json.dumps(self.VIEW[int(args[2])])
         if args[0] == "api":
@@ -2078,7 +2082,7 @@ class Watch(unittest.TestCase):
         self.assertNotIn(d + ": skipped", log)
         state = json.loads(prbot.WATCH_STATE.read_text())
         self.assertEqual(set(bad) & set(state), {b})  # 2 is still open, so it gets a fresh entry
-        self.assertEqual(state[b], {})
+        self.assertEqual(state[b], {"done": True, "done_labels": ["agent:codex"]})  # its review ran, so it is done
         self.assertEqual(prbot.valid_state_entries(state), state)
 
     def test_skipped_pr_is_reviewed_once_it_is_labeled(self):
@@ -2089,6 +2093,88 @@ class Watch(unittest.TestCase):
         log = self.run_pass(limit=5)
         self.assertIn((4, "codex"), self.runs)
         self.assertNotIn("skipped", log)
+
+    def state(self):
+        return json.loads(prbot.WATCH_STATE.read_text())
+
+    def calls_for(self, n):
+        return [c for c in self.calls if (c[:2] == ["pr", "view"] and c[2] == str(n))
+                or (c[0] == "api" and c[1].startswith(f"repos/o/r/pulls/{n}/"))]
+
+    def test_pr_list_asks_for_labels(self):
+        self.run_pass(limit=5)
+        self.assertEqual(self.listed_fields, ["number,isDraft,headRefOid,labels"])
+
+    def test_finished_pr_is_remembered_and_skipped_without_api_calls(self):
+        self.run_pass(limit=5)  # 3 was already reviewed by codex; 2 and 5 get claude reviews
+        self.reviews[2] = [["claude-pr-gh[bot]", "Reviewed commit `" + "b" * 10 + "`"]]
+        self.reviews[5] = [["claude-pr-gh[bot]", "Reviewed commit `" + "e" * 10 + "`"]]
+        state = self.state()
+        for n in (2, 3, 5):
+            sha = self.SHA[n][:10]
+            self.assertEqual(state[f"o/r#{n}@{sha}"].get("done"), True, n)
+        self.assertEqual(state["o/r#3@" + "c" * 10]["done_labels"], [])
+        self.assertEqual(state["o/r#2@" + "b" * 10]["done_labels"], ["agent:codex"])
+        self.assertNotIn("done", state["o/r#4@" + "d" * 10])  # unattributed: still skipped, not done
+        self.calls.clear()
+        log = self.run_pass(limit=5)
+        for n in (2, 3, 5):
+            self.assertEqual(self.calls_for(n), [], n)  # only the list call touched them
+        self.assertNotIn("running", log)
+        self.assertTrue(self.calls_for(4))  # 4 is still looked at, as before
+        self.assertEqual(self.state()["o/r#3@" + "c" * 10]["done"], True)  # kept on the next save
+
+    def test_a_label_change_on_a_finished_commit_is_looked_at_again(self):
+        self.run_pass(limit=5)
+        self.reviews[2] = [["claude-pr-gh[bot]", "Reviewed commit `" + "b" * 10 + "`"]]
+        self.VIEW = {**self.VIEW, 2: dict(PR15, labels=[{"name": "agent:codex"}, {"name": "review:codex"}])}
+        self.calls.clear()
+        self.run_pass(limit=5)
+        self.assertIn((2, "codex"), self.runs)  # the new label asked for a codex review
+        self.assertTrue(self.calls_for(2))
+
+    def test_a_new_commit_is_not_covered_by_the_old_marker(self):
+        self.run_pass(limit=5)
+        self.reviews[2] = [["claude-pr-gh[bot]", "Reviewed commit `" + "b" * 10 + "`"]]
+        self.SHA = {**self.SHA, 2: "f" * 40}
+        self.run_pass(limit=5)
+        self.assertEqual(self.runs.count((2, "claude")), 2)
+
+    def test_nothing_is_marked_done_while_a_review_is_owed(self):
+        self.reviews_fail = True
+        self.run_pass(limit=5)
+        state = self.state()
+        self.assertNotIn("done", state["o/r#2@" + "b" * 10])  # its review failed
+        self.assertIn("failed_claude", state["o/r#2@" + "b" * 10])
+        self.assertEqual(state["o/r#3@" + "c" * 10]["done"], True)  # 3 needed nothing
+        self.runs.clear()
+        self.reviews_fail = False
+        self.run_pass(limit=1)  # 2 and 5 wait out the retry delay, so nothing runs and nothing is marked
+        self.assertNotIn("done", self.state()["o/r#5@" + "e" * 10])
+
+    def test_review_over_the_limit_is_not_marked_done(self):
+        self.run_pass(limit=1)
+        self.assertNotIn("done", self.state()["o/r#5@" + "e" * 10])
+        self.assertEqual(self.runs, [(2, "claude")])
+        self.run_pass(limit=1)
+        self.assertEqual(self.runs, [(2, "claude"), (5, "claude")])
+
+    def test_dry_run_marks_nothing_done(self):
+        self.run_pass(dry_run=True)
+        self.assertFalse(prbot.WATCH_STATE.exists())
+        self.run_pass(limit=5)
+        self.assertEqual(sorted(self.runs), [(2, "claude"), (5, "claude")])  # the dry run did not hide them
+
+    def test_done_marker_fields_are_validated(self):
+        now = __import__("time").time()
+        ok = {"done": True, "done_labels": ["agent:claude"]}
+        self.assertIsNone(prbot.state_entry_problem("o/r#1@" + "a" * 10, ok, now))
+        for bad in ({"done": False}, {"done": 1}, {"done_labels": "x"}, {"done_labels": [1]}):
+            self.assertIsNotNone(prbot.state_entry_problem("o/r#1@" + "a" * 10, bad, now))
+
+    def test_queue_path_without_labels_in_the_view_still_works(self):
+        self.assertEqual(prbot.label_names({}), [])
+        self.assertEqual(prbot.label_names({"labels": [{"name": "B"}, {"name": "a"}]}), ["a", "b"])
 
 
 class WatchQueue(unittest.TestCase):
@@ -2120,7 +2206,8 @@ class WatchQueue(unittest.TestCase):
             if n == 9:
                 prbot.die("gh pr view 9 failed: HTTP 502")
             return json.dumps({"number": n, "state": "CLOSED" if n in self.CLOSED else "OPEN",
-                               "isDraft": n == 1, "headRefOid": self.SHA.get(n, "6" * 40)})
+                               "isDraft": n == 1, "headRefOid": self.SHA.get(n, "6" * 40),
+                               "labels": self.VIEW.get(n, {"labels": []})["labels"]})
         return Watch.fake_gh(self, args)
 
     def event(self, number, event="opened", repo="o/r", **extra):

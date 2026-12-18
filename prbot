@@ -2586,7 +2586,9 @@ STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
 
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
-    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>}."""
+    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>,
+    "done": true, "done_labels": ["agent:claude"]}. done says every reviewer has reviewed this commit; done_labels
+    are the PR's labels (sorted, lower case) when it was set, because a label added later can ask for a review."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
     if not isinstance(entry, dict):
@@ -2598,6 +2600,12 @@ def state_entry_problem(key, entry, now):
         elif k == "baseline":
             if v is not True:
                 return "baseline is not true"
+        elif k == "done":
+            if v is not True:
+                return "done is not true"
+        elif k == "done_labels":
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                return "done_labels is not a list of strings"
         elif k in (f"failed_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
@@ -2703,12 +2711,19 @@ def watch_setup(dry_run, limit, baseline):
 RESULT_RANK = ("done", "limit", "later", "failed").index   # for max(): the worst result of several wins
 
 
+def label_names(p):
+    """The PR's label names from a gh pr list or pr view result, lower case and sorted."""
+    return sorted(str(l.get("name", "")).lower() for l in p.get("labels") or [] if isinstance(l, dict))
+
+
 def watch_pr(repo, p, state, seen, ctx):
     """The watcher's decision for one PR. p has number, isDraft and headRefOid, plus state when it comes from
     `gh pr view`. Returns "done" when nothing is left to do on this commit, "limit" when a review only waits
     because this run used up its limit, "later" when a review waits out the retry delay after a failure or needs
     a reviewer bot that is not registered or not installed, and "failed" when the PR could not be read or a
-    review failed. With several reviewers the worst one wins."""
+    review failed. With several reviewers the worst one wins. "done" for a PR whose reviewers have all reviewed this
+    commit is saved in its state entry (done and done_labels), so later passes return before any API call as long as
+    its labels, which come with p, stay the same. A dry run, a skipped PR and one with a review still owed save nothing."""
     if p["isDraft"] or p.get("state", "OPEN") != "OPEN":
         return "done"
     log, installed = watch_log, ctx["installed"]
@@ -2721,6 +2736,8 @@ def watch_pr(repo, p, state, seen, ctx):
         return "done"
     if entry.get("baseline"):
         return "done"
+    if entry.get("done") is True and p.get("labels") is not None and entry.get("done_labels") == label_names(p):
+        return "done"  # every reviewer already reviewed this commit and no label changed: no further API calls
     try:
         # labels are read even for a PR skipped before: a label added later, on the same commit, starts its review
         pr = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json", "labels,commits"]))
@@ -2731,6 +2748,8 @@ def watch_pr(repo, p, state, seen, ctx):
                 log(f"{key}: skipped, can't tell who wrote it ({why}). Label it agent:claude or "
                     f"agent:codex, or run: prbot review {n} -R {repo} --reviewer claude|codex|both")
             entry["skipped"] = why
+            entry.pop("done", None)
+            entry.pop("done_labels", None)
             return "done"
         entry.pop("skipped", None)
         todo = [r for r in reviewers if r not in reviewed_by(repo, n, sha, ctx["slugs"])]
@@ -2738,6 +2757,7 @@ def watch_pr(repo, p, state, seen, ctx):
         log(f"{key}: could not read the PR; will retry")
         return "failed"
     result, rank = "done", RESULT_RANK
+    owed = False  # a review that did not run for real this pass
     for r in todo:
         # an unavailable reviewer bot leaves the review owed, so a queue run defers the event instead of dropping it
         if r not in installed:
@@ -2758,6 +2778,7 @@ def watch_pr(repo, p, state, seen, ctx):
         ctx["runs"] += 1
         if ctx["dry_run"]:
             log(f"{key}: would run a {r} review")
+            owed = True
             continue
         log(f"{key}: running a {r} review")
         try:
@@ -2766,6 +2787,11 @@ def watch_pr(repo, p, state, seen, ctx):
             entry[f"failed_{r}"] = time.time()
             log(f"{key}: {r} review failed; retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
+    if result == "done" and not owed and not ctx["dry_run"] and p.get("labels") is not None:
+        entry["done"], entry["done_labels"] = True, label_names(p)
+    else:
+        entry.pop("done", None)
+        entry.pop("done_labels", None)
     return result
 
 
@@ -2777,7 +2803,7 @@ def watch_repos(repos, state, seen, ctx, skip=()):
     for repo in sorted(repos):
         try:
             prs = json.loads(gh_read(["pr", "list", "-R", repo, "--state", "open", "--limit", "100",
-                                      "--json", "number,isDraft,headRefOid"]))
+                                      "--json", "number,isDraft,headRefOid,labels"]))
         except SystemExit:
             watch_log(f"{repo}: could not list PRs; skipping this pass")
             unlisted.add(repo)
@@ -3100,7 +3126,7 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
     for (repo, n), paths in groups.items():
         try:
             p = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json",
-                                    "number,state,isDraft,headRefOid"]))
+                                    "number,state,isDraft,headRefOid,labels"]))
             result = watch_pr(repo, p, state, seen, ctx)
         except (SystemExit, Exception) as e:
             note_config_problem(e)

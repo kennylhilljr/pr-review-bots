@@ -21,6 +21,8 @@ The hourly pass finds the queue directory through `PRBOT_QUEUE_DIR`, which defau
 
 Besides one file per PR event, the router may write a sweep, a uniquely named `sweep-<UTC time>-<hex>.json`, when it can't tell which PR an event was about. A queue run handles sweeps after the PR events by making the full pass over the named repository, or over all of them when `repo` is null, and deletes only the sweep files it listed at the start.
 
+The installed backstop job may not match the template here. It was first installed by `install-watch.sh`, which sets `StartInterval` to 300; the plist in this directory says 3600. Compare with `plutil -p ~/Library/LaunchAgents/com.kennylhilljr.prbot-watch.plist` and, to make it hourly, follow Install below. The queue job's installed plist matches the template.
+
 The two plists in this directory hold absolute paths for this Mac, because launchd does not expand `~`. `install-watch.sh` is the older installer: it generates the single 5-minute job for whatever machine it runs on, and it is also the rollback below.
 
 ## Install
