@@ -593,8 +593,8 @@ goes out unnamed. The tag is a login or tool name, never a token.
 
 prbot reads its config, watch state, event queue and OpenClaw event log from
 paths in Kenny's home folder. Tests must never touch those. `tests/__init__.py`
-sets `PRBOT_CONFIG_DIR`, `PRBOT_QUEUE_DIR` and `PRBOT_OPENCLAW_EVENTS` to a
-per-run temp folder before any test module imports prbot, and deletes that
+sets `PRBOT_CONFIG_DIR`, `PRBOT_QUEUE_DIR`, `PRBOT_OPENCLAW_EVENTS` and
+`PRBOT_ATTENTION_FALLBACK` to a per-run temp folder before any test module imports prbot, and deletes that
 folder when the run ends. It overwrites values already in the environment. If
 the system temp folder sits under `~/.config`, `~/.local/state` or
 `~/.openclaw` (OpenClaw can set `TMPDIR` that way), it uses `/tmp` instead.

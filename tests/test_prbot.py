@@ -1837,6 +1837,55 @@ class OpenClaw(unittest.TestCase):
                 sys.modules.pop(m)
             sys.modules.update(cached)
 
+    def fallback_lines(self):
+        path = prbot.ATTENTION_FALLBACK
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def use_fallback(self):
+        saved = prbot.ATTENTION_FALLBACK
+        prbot.ATTENTION_FALLBACK = Path(self.tmp.name, "state", "attention-fallback.jsonl")  # folder made on demand
+        self.addCleanup(setattr, prbot, "ATTENTION_FALLBACK", saved)
+
+    def test_undelivered_alert_is_appended_to_the_fallback_log(self):
+        self.use_fallback()
+        prbot.OPENCLAW_RUNTIME = Path(self.tmp.name, "no-runtime")
+        self.assertFalse(prbot.openclaw_attention("[claude-pr-gh] review findings: o/r#1", {"url": "https://x/1"}))
+        self.assertFalse(prbot.openclaw_attention("second", {"n": 2}))
+        lines = self.fallback_lines()
+        self.assertEqual([l["reason"] for l in lines], ["[claude-pr-gh] review findings: o/r#1", "[prbot] second"])
+        self.assertEqual(lines[0]["type"], "attention.required")
+        self.assertEqual(lines[0]["detail"], {"url": "https://x/1"})
+        self.assertEqual(lines[0]["run_id"], "github")
+        self.assertEqual(oct(prbot.ATTENTION_FALLBACK.stat().st_mode & 0o777), "0o600")
+
+    def test_delivered_alert_writes_no_fallback(self):
+        self.use_fallback()
+        self.fake_runtime()
+        self.assertTrue(prbot.openclaw_attention("delivered", {}))
+        self.assertEqual(self.fallback_lines(), [])
+
+    def test_fallback_withholds_a_secret_but_keeps_the_alert(self):
+        self.use_fallback()
+        prbot.OPENCLAW_RUNTIME = Path(self.tmp.name, "no-runtime")
+        prbot.openclaw_attention("blocked", {"log": "token ghp_" + "a" * 36})
+        text = prbot.ATTENTION_FALLBACK.read_text()
+        self.assertNotIn("ghp_", text)
+        self.assertEqual(self.fallback_lines()[0]["reason"], "[prbot] blocked")
+        self.assertIn("withheld", self.fallback_lines()[0]["detail"])
+
+    def test_fallback_failure_never_raises(self):
+        blocker = Path(self.tmp.name, "file")
+        blocker.write_text("x")
+        saved = prbot.ATTENTION_FALLBACK
+        prbot.ATTENTION_FALLBACK = blocker / "sub" / "fallback.jsonl"  # its parent is a file
+        self.addCleanup(setattr, prbot, "ATTENTION_FALLBACK", saved)
+        prbot.OPENCLAW_RUNTIME = Path(self.tmp.name, "no-runtime")
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(prbot.openclaw_attention("x", {"d": object()}))
+        self.assertIn("could not write the attention fallback log", err.getvalue())
+
     def test_count_findings(self):
         review = "### P1: crash on empty input\n...\n### P2: slow path\n### P3: naming\nCP2 is not a priority."
         self.assertEqual(prbot.count_findings(review), 2)
@@ -2642,6 +2691,33 @@ class WatchQueue(unittest.TestCase):
         self.assertEqual((code, self.left(), self.names("deferred"), self.names("rejected")), (2, [], [], [name]))
         self.assertEqual(self.read("rejected", name)["attempts"], prbot.MAX_ATTEMPTS)
         self.assertIn(f"giving up after {prbot.MAX_ATTEMPTS} attempts", log)
+
+    def test_rejection_after_too_many_attempts_alerts_once_and_earlier_deferrals_do_not(self):
+        events = []
+        with mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append((r, d)) or True):
+            self.fail_on = {2}
+            self.event(2, attempts=3)  # an ordinary deferral: no alert
+            self.run_queue(limit=5)
+            self.assertEqual(events, [])
+            prbot.WATCH_STATE.unlink()
+            for p in (self.queue.parent / (self.queue.name + "-deferred")).iterdir():
+                p.rename(self.queue / p.name)
+            name = self.event(5, attempts=prbot.MAX_ATTEMPTS - 1).name
+            self.fail_on = {5}
+            self.run_queue(limit=5)
+        self.assertEqual(len(events), 1)
+        reason, detail = events[0]
+        self.assertEqual(reason, "queue event rejected: o/r#5")
+        self.assertEqual((detail["file"], detail["attempts"]), (name, prbot.MAX_ATTEMPTS))
+        self.assertEqual(detail["why"], "o/r#5 failed")
+
+    def test_dry_run_rejection_sends_no_alert(self):
+        events = []
+        with mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append((r, d)) or True):
+            self.fail_on = {2}
+            name = self.event(2, attempts=prbot.MAX_ATTEMPTS - 1).name
+            self.run_queue(limit=5, dry_run=True)
+        self.assertEqual((events, self.left()), ([], [name]))
 
     def test_malformed_events_are_rejected(self):
         bad = {"not-json.json": "{oops", "list.json": "[1, 2]", "issue.json": json.dumps({"repo": "o/r", "kind": "issue", "number": 2}),
@@ -4595,8 +4671,8 @@ class GuardDocs(unittest.TestCase):
                 self.assertNotIn("not a full shell parser", text)
 
 
-STATE_ATTRS = ("CONFIG_DIR", "CONFIG", "WATCH_STATE", "QUEUE_DIR", "OPENCLAW_EVENTS")
-STATE_KEYS = ("PRBOT_CONFIG_DIR", "PRBOT_QUEUE_DIR", "PRBOT_OPENCLAW_EVENTS")
+STATE_ATTRS = ("CONFIG_DIR", "CONFIG", "WATCH_STATE", "QUEUE_DIR", "OPENCLAW_EVENTS", "ATTENTION_FALLBACK")
+STATE_KEYS = ("PRBOT_CONFIG_DIR", "PRBOT_QUEUE_DIR", "PRBOT_OPENCLAW_EVENTS", "PRBOT_ATTENTION_FALLBACK")
 # discovers the tests the way the test command does, then checks the prbot it loaded; self-contained on purpose
 PROBE = """
 import sys, unittest
@@ -4606,7 +4682,7 @@ loader.discover("tests", top_level_dir=".")
 assert not loader.errors, loader.errors
 p = sys.modules["tests.test_prbot"].prbot
 forbidden = [(Path.home() / r).resolve() for r in (".config", ".local/state", ".openclaw")]
-bad = [n for n in ("CONFIG_DIR", "CONFIG", "WATCH_STATE", "QUEUE_DIR", "OPENCLAW_EVENTS")
+bad = [n for n in ("CONFIG_DIR", "CONFIG", "WATCH_STATE", "QUEUE_DIR", "OPENCLAW_EVENTS", "ATTENTION_FALLBACK")
        for r in forbidden if Path(getattr(p, n)).resolve().is_relative_to(r)]
 assert not bad, bad
 """

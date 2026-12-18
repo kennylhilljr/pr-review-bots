@@ -2513,6 +2513,9 @@ OPENCLAW_RUNTIME = Path(os.environ.get("PRBOT_OPENCLAW_RUNTIME",
                                        Path.home() / ".local/share/openclaw-ecc-orchestrator/runtime/src"))
 OPENCLAW_EVENTS = Path(os.environ.get("PRBOT_OPENCLAW_EVENTS",
                                       Path.home() / ".local/state/openclaw-ecc-orchestrator/openclaw-events.jsonl"))
+# Where an alert goes when OpenClaw can't take it. Shared with the other GitHub bots, which append to the same file.
+ATTENTION_FALLBACK = Path(os.environ.get("PRBOT_ATTENTION_FALLBACK",
+                                         Path.home() / ".local/state/github-events/attention-fallback.jsonl")).expanduser()
 OPENCLAW_RUN = "github"   # one pseudo-run for all GitHub activity, so OpenClaw's run list gets one entry, not one per issue
 SOURCE_TAG = re.compile(r"\[[a-z0-9][a-z0-9-]{0,38}\] ")   # "[claude-pr-gh] ": the bot or tool a message comes from
 
@@ -2526,11 +2529,41 @@ def source_tagged(reason, limit=100):
     return tag + text[:limit]
 
 
+def attention_fallback(reason, detail):
+    """Append the alert that OpenClaw could not take to ATTENTION_FALLBACK as one JSON line, so it is not lost.
+    The OpenClaw writer redacts; this one can't, so an event whose text looks like a secret or a private path
+    (leaked_secret) keeps its reason with the detail withheld. Never raises; returns whether the line was written."""
+    try:
+        event = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": "attention.required",
+                 "run_id": OPENCLAW_RUN, "source": "prbot", "reason": reason, "state": "needs-kenny", "detail": detail}
+        line = json.dumps(event, default=str)
+        label = leaked_secret(line)
+        if label:
+            event["detail"] = f"[withheld: it contains {label}]"
+            line = json.dumps(event, default=str)
+        ATTENTION_FALLBACK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(ATTENTION_FALLBACK, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(line + "\n")  # one write, so lines from two processes don't interleave
+        return True
+    except Exception as e:  # a full disk or a bad path must not stop a review or a queue run
+        print(f"prbot: could not write the attention fallback log: {e}", file=sys.stderr)
+        return False
+
+
 def openclaw_attention(reason, detail):
     """Append an attention.required event to OpenClaw's event log through the runtime's own writer, which locks,
     orders, redacts and truncates. The reason starts with a source tag (source_tagged). Never raises and never
-    blocks GitHub work: returns False if it couldn't."""
+    blocks GitHub work: returns False if it couldn't, after appending the event to the fallback log
+    (attention_fallback) so it is not lost."""
     reason = source_tagged(reason)
+    if _openclaw_emit(reason, detail):
+        return True
+    attention_fallback(reason, detail)
+    return False
+
+
+def _openclaw_emit(reason, detail):
     try:
         if not OPENCLAW_EVENTS.parent.is_dir() or not OPENCLAW_RUNTIME.is_dir():
             return False
@@ -3065,8 +3098,14 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             attempts = 0
         ev["attempts"] = attempts + 1
         if ev["attempts"] >= MAX_ATTEMPTS:
-            act(f"move to {rejected}", path, f"{why}; giving up after {ev['attempts']} attempts",
-                lambda: move_into(path, rejected, ev))
+            def give_up():
+                move_into(path, rejected, ev)
+                if not dry_run:  # only after the move: a file that vanished first was not rejected by this run
+                    what = f"{ev.get('repo')}#{ev['number']}" if ev.get("number") else f"sweep of {ev.get('repo') or 'all repos'}"
+                    openclaw_attention(f"queue event rejected: {what}",
+                                       {"file": path.name, "why": why, "attempts": ev["attempts"],
+                                        "rejected_dir": str(rejected)})
+            act(f"move to {rejected}", path, f"{why}; giving up after {ev['attempts']} attempts", give_up)
         else:
             act(f"move to {deferred}", path, f"{why}; attempt {ev['attempts']}", lambda: move_into(path, deferred, ev))
 
