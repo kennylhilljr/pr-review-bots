@@ -452,6 +452,16 @@ match the code. Findings must be at least 80% likely to be real. The checks
 live in one prompt rather than in the plugin because Codex can't run Claude
 Code plugins, and because one run keeps each review inside the timeout.
 
+When the PR closes an issue in the same repository, the prompt also carries
+that issue's title and body (cut to 4000 characters), and the plan units from
+issue-worker-bots when the branch is `bot/<n>-...`, between `<requirements>`
+tags that the prompt calls data. The reviewer is told to report P1 for a stated
+requirement the diff leaves unmet. The issue is read with `gh issue view`
+after the `gh pr view` call that names `closingIssuesReferences`; it is still
+one model call. If the issue can't be read, or its text looks like a secret
+(`leaked_secret`), the old prompt is used unchanged. A closing reference to
+another repository is not read, because its text could be private.
+
 ## Reviews as PRs come in
 
 `prbot watch` runs every 5 minutes from a launchd job on Kenny's Mac rather
