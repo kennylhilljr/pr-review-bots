@@ -420,6 +420,22 @@ reviewer returns text; prbot posts it as a PR review comment through that
 agent's bot, with a line saying why that agent was chosen and which commit it
 reviewed.
 
+Claude Code moves to another model when its safety checks refuse a response
+(seen: `claude-opus-4-8`), and some subagents run on another model, so a
+Claude review may not come from the model the run started on. prbot runs
+Claude with `--output-format stream-json --verbose` and compares the init
+event's model with the models on assistant events (subagents included) and
+in the result's `modelUsage`. When they differ, the posted review carries a
+"Model check" line above the footer naming them. prbot labels the mismatch
+rather than failing on it, because failing would let a PR that provokes a
+refusal block its own review. It fails the review when the output is
+malformed, names no model that answered, or ends in an error result. Its
+messages for those cases are fixed text, and model names and the label go
+through the same `leaked_secret` check as the review text. Even with
+`--no-session-persistence`, each Claude review leaves `subagents/*.meta.json`
+files under `~/.claude/projects/`; they hold the agent type and description,
+not review content.
+
 The diff and the repo's AGENTS.md come from the PR author, so a review can be
 a prompt injection target: a planted line asking the reviewer to quote
 `~/.config/prbot/claude.pem` would otherwise end up in a public comment. Two

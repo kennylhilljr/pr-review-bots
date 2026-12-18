@@ -1802,8 +1802,8 @@ class OpenClaw(unittest.TestCase):
                  mock.patch.object(prbot, "detect_author", lambda pr: (None, "test")), \
                  mock.patch.object(prbot, "choose_reviewers", lambda *a: ([reviewer], "test")), \
                  mock.patch.object(prbot, "bot_config", lambda b: {"slug": f"{b}-review-app"}), \
-                 mock.patch.object(prbot, "run_review", lambda *a: "P1 a bug"), \
-                 mock.patch.object(prbot, "review_body", lambda r, why, pr, text: text), \
+                 mock.patch.object(prbot, "run_review", lambda *a: ("P1 a bug", None)), \
+                 mock.patch.object(prbot, "review_body", lambda r, why, pr, text, note=None: text), \
                  mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
                  mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
                  mock.patch.object(prbot, "repo_from_git", lambda: None), \
@@ -3002,6 +3002,24 @@ class ReviewTimeout(unittest.TestCase):
             w.tearDown()
 
 
+def claude_stream(text, init="claude-opus-5-5", assistant=("claude-opus-5-5",), usage=("claude-opus-5-5",),
+                  subagent=(), result_extra=None):
+    """Claude Code's stream-json output for a review that replies `text`, as JSON Lines."""
+    events = [] if init is None else [{"type": "system", "subtype": "init", "model": init}]
+    events += [{"type": "assistant", "message": {"model": m, "content": []}, "parent_tool_use_id": None}
+               for m in assistant]
+    events += [{"type": "assistant", "message": {"model": m, "content": []}, "parent_tool_use_id": "toolu_1"}
+               for m in subagent]
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": text,
+              "modelUsage": {m: {} for m in usage}}
+    result.update(result_extra or {})
+    return "\n".join(json.dumps(e) for e in events + [result])
+
+
+# The default stream with the literal TEXT standing for the JSON-encoded reply, for fake claude scripts.
+CLAUDE_STREAM_SOURCE = claude_stream("@@").replace('"@@"', "TEXT")
+
+
 class ReviewPrompt(unittest.TestCase):
     """Both reviewer CLIs get the same full prompt, so Codex reviews are as thorough as Claude's. Codex also gets a
     note on starting subagents in its --ephemeral run."""
@@ -3015,7 +3033,7 @@ class ReviewPrompt(unittest.TestCase):
                             f"json.dump(sys.argv[1:], open({str(Path(self.tmp.name, name + '.args'))!r}, 'w'))\n"
                             "a = sys.argv\n"
                             "if '-o' in a: open(a[a.index('-o') + 1], 'w').write('Nothing worth reporting.')\n"
-                            "else: print('Nothing worth reporting.')\n")
+                            f"else: print({claude_stream('Nothing worth reporting.')!r})\n")
             fake.chmod(0o755)
         self.saved = os.environ["PATH"]
         os.environ["PATH"] = f"{self.tmp.name}{os.pathsep}{os.environ['PATH']}"
@@ -3028,7 +3046,7 @@ class ReviewPrompt(unittest.TestCase):
     def test_both_reviewers_get_every_check(self):
         prompts = {}
         for reviewer in ("claude", "codex"):
-            self.assertEqual(prbot.run_review(reviewer, self.pr, "diff", self.tmp.name), "Nothing worth reporting.")
+            self.assertEqual(prbot.run_review(reviewer, self.pr, "diff", self.tmp.name)[0], "Nothing worth reporting.")
             args = json.loads(Path(self.tmp.name, reviewer + ".args").read_text())
             prompts[reviewer] = next(a for a in args if a.startswith("You are reviewing"))
         # the same review prompt; Codex alone gets a note on how its --ephemeral run can start subagents
@@ -3057,7 +3075,7 @@ class ReviewLeak(unittest.TestCase):
                             f"text = open({str(self.reply)!r}).read()\n"
                             "a = sys.argv\n"
                             "if '-o' in a: open(a[a.index('-o') + 1], 'w').write(text)\n"
-                            "else: print(text)\n")
+                            f"else: print({CLAUDE_STREAM_SOURCE!r}.replace('TEXT', json.dumps(text)))\n")
             fake.chmod(0o755)
         self.saved = os.environ["PATH"]
         os.environ["PATH"] = f"{self.tmp.name}{os.pathsep}{os.environ['PATH']}"
@@ -3074,7 +3092,7 @@ class ReviewLeak(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             try:
-                return prbot.run_review(reviewer, self.pr, "diff", self.tmp.name), err.getvalue()
+                return prbot.run_review(reviewer, self.pr, "diff", self.tmp.name)[0], err.getvalue()
             except SystemExit:
                 return None, err.getvalue()
 
@@ -3153,11 +3171,14 @@ class ReviewLeak(unittest.TestCase):
             self.assertNotIn(loose, args)
 
     def test_reviewers_skip_the_users_git_config(self):
+        Path(self.tmp.name, "claude").write_text(
+            "#!/usr/bin/env python3\nimport json, os\n"
+            "text = os.environ['GIT_CONFIG_GLOBAL'] + ' ' + os.environ['GIT_CONFIG_NOSYSTEM']\n"
+            f"print({CLAUDE_STREAM_SOURCE!r}.replace('TEXT', json.dumps(text)))\n")
+        Path(self.tmp.name, "codex").write_text(
+            "#!/bin/sh\necho \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\"\n"
+            "for a; do [ \"$prev\" = -o ] && echo \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\" > \"$a\"; prev=$a; done\n")
         for name in ("claude", "codex"):
-            fake = Path(self.tmp.name, name)
-            fake.write_text("#!/bin/sh\necho \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\"\n"
-                            "for a; do [ \"$prev\" = -o ] && echo \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\" > \"$a\"; "
-                            "prev=$a; done\n")
             with self.subTest(reviewer=name):
                 self.assertEqual(self.review(name, "")[0], f"{os.devnull} 1")
 
@@ -3176,7 +3197,7 @@ class ReviewLeak(unittest.TestCase):
                  mock.patch.object(prbot, "choose_reviewers", lambda *a: (["codex"], "test")), \
                  mock.patch.object(prbot, "bot_config", lambda b: {"slug": "x"}), \
                  mock.patch.object(prbot, "run_review",
-                                   lambda r, pr, diff, cwd: seen.append((cwd, sorted(os.listdir(cwd)))) or "ok"), \
+                                   lambda r, pr, diff, cwd: seen.append((cwd, sorted(os.listdir(cwd)))) or ("ok", None)), \
                  mock.patch.object(prbot, "repo_from_git", lambda: "o/r" if in_repo else None), \
                  mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
                 saved = os.getcwd()
@@ -3235,6 +3256,191 @@ class ReviewLeak(unittest.TestCase):
 
 # a third-party action pinned to a full commit SHA, with the release it came from as a comment
 PINNED_ACTION = r"^[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$"
+
+
+class ReviewModelFallback(unittest.TestCase):
+    """Issue 56: when Claude Code's safety checks refuse a response it carries on with another model, subagents
+    included, and the review text doesn't say so. prbot reads the models from Claude's stream-json output and labels
+    a review that other models answered; it fails the review when the output names no model."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.stream = Path(self.tmp.name, "stream.jsonl")
+        self.exit = Path(self.tmp.name, "exit")
+        self.exit.write_text("0")
+        fake = Path(self.tmp.name, "claude")
+        fake.write_text(f"#!/usr/bin/env python3\nimport json, sys\n"
+                        f"json.dump(sys.argv[1:], open({str(Path(self.tmp.name, 'claude.args'))!r}, 'w'))\n"
+                        f"sys.stdout.write(open({str(self.stream)!r}).read())\n"
+                        f"sys.exit(int(open({str(self.exit)!r}).read()))\n")
+        fake.chmod(0o755)
+        self.saved = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.tmp.name}{os.pathsep}{os.environ['PATH']}"
+        self.pr = {"number": 20, "url": "https://github.com/o/r/pull/20", "title": "t", "headRefOid": "a" * 40}
+
+    def tearDown(self):
+        os.environ["PATH"] = self.saved
+        self.tmp.cleanup()
+
+    def review(self, stream):
+        """(text, note) or None when the review failed, and stderr."""
+        import io
+        from contextlib import redirect_stderr
+        self.stream.write_text(stream)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                return prbot.run_review("claude", self.pr, "diff", self.tmp.name), err.getvalue()
+            except SystemExit:
+                return None, err.getvalue()
+
+    def body(self, text, note):
+        with mock.patch.object(prbot, "load_config", lambda: {}):
+            return prbot.review_body("claude", "test", self.pr, text, note)
+
+    def test_a_fallback_seen_only_in_assistant_events_is_labelled(self):
+        got, err = self.review(claude_stream("Nothing worth reporting.", assistant=("claude-opus-5-5", "claude-opus-4-8")))
+        self.assertIsNotNone(got, err)
+        text, note = got
+        self.assertEqual(text, "Nothing worth reporting.")
+        self.assertIn("Model check", note)
+        self.assertIn("`claude-opus-5-5`", note)
+        self.assertIn("`claude-opus-4-8`", note)
+        body = self.body(text, note)
+        self.assertLess(body.index(note), body.index("<sub>Reviewed commit"))
+        self.assertEqual(prbot.REVIEWED.search(body).group(1), "a" * 10)
+        self.assertEqual(prbot.count_findings(body), 0)   # the label is not counted as a finding
+        self.assertNotIn("—", note)
+        self.assertNotIn("–", note)
+
+    def test_a_fallback_in_a_subagent_is_labelled(self):
+        got, err = self.review(claude_stream("ok", subagent=("claude-opus-4-8",)))
+        self.assertIsNotNone(got, err)
+        self.assertIn("`claude-opus-4-8`", got[1])
+
+    def test_a_fallback_seen_only_in_model_usage_is_labelled(self):
+        got, err = self.review(claude_stream("ok", usage=("claude-opus-5-5", "claude-opus-4-8")))
+        self.assertIsNotNone(got, err)
+        self.assertIn("`claude-opus-4-8`", got[1])
+
+    def test_one_model_gets_no_label(self):
+        stream = claude_stream("ok", assistant=("claude-opus-5-5", "<synthetic>"))
+        got, err = self.review(stream)
+        self.assertEqual(got, ("ok", None), err)
+        self.assertNotIn("Model check", self.body(*got))
+
+    def test_output_that_names_no_answering_model_fails(self):
+        cases = {
+            "plain text": "Nothing worth reporting.\n",
+            "no init event": claude_stream("ok", init=None),
+            "no result event": claude_stream("ok").rsplit("\n", 1)[0],
+            "error result": claude_stream("ok", result_extra={"is_error": True}),
+            "error subtype": claude_stream("ok", result_extra={"subtype": "error_max_turns"}),
+            "no model answered": claude_stream("ok", assistant=(), usage=()).replace(', "modelUsage": {}', ""),
+            "empty modelUsage": claude_stream("ok", assistant=(), usage=()),
+            "only synthetic messages": claude_stream("ok", assistant=("<synthetic>",), usage=()),
+            "empty result": claude_stream("  "),
+        }
+        for name, stream in cases.items():
+            with self.subTest(case=name):
+                got, err = self.review(stream)
+                self.assertIsNone(got)
+                self.assertIn("claude review failed", err)
+                self.assertNotIn("Traceback", err)
+
+    def test_malformed_metadata_fails(self):
+        init = json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5"})
+        good = claude_stream("ok")
+        result = {"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+                  "modelUsage": {"claude-opus-5-5": {}}}
+        cases = {
+            "array line": good + "\n[1, 2]",
+            "assistant message is a string": init + "\n" + json.dumps({"type": "assistant", "message": "x"}),
+            "assistant model is a number": init + "\n" + json.dumps({"type": "assistant", "message": {"model": 5}}),
+            "type is a number": good + "\n" + json.dumps({"type": 3}),
+            "result is a list": init + "\n" + json.dumps(dict(result, result=["ok"])),
+            "is_error is a string": init + "\n" + json.dumps(dict(result, is_error="false")),
+            "modelUsage is a list": init + "\n" + json.dumps(dict(result, modelUsage=["claude-opus-5-5"])),
+            "init model is null": json.dumps({"type": "system", "subtype": "init", "model": None}) + "\n"
+                                  + json.dumps(result),
+        }
+        for name, stream in cases.items():
+            with self.subTest(case=name):
+                got, err = self.review(stream)
+                self.assertIsNone(got)
+                self.assertIn("its stream-json output could not be read", err)
+
+    def test_token_shaped_model_names_are_neither_posted_nor_logged(self):
+        # built from parts so scripts/check.sh's secret scan doesn't flag this file
+        for name in ("sk-" + "ant-" + "aB3x" * 6, "AKIA" + "ABCD2345" * 2, "x\n## injected", "<b>x</b>"):
+            for where in ("assistant", "usage", "init"):
+                with self.subTest(name=name, where=where):
+                    kwargs = {where: name} if where == "init" else {where: ("claude-opus-5-5", name)}
+                    got, err = self.review(claude_stream("ok", **kwargs))
+                    self.assertIsNone(got)
+                    self.assertIn("claude review failed: it reported an unexpected model name", err)
+                    self.assertNotIn(name, err)
+
+    def test_an_error_subtype_holding_a_secret_is_not_logged(self):
+        token = "gh" + "s_" + "aB3x" * 9
+        got, err = self.review(claude_stream("ok", result_extra={"is_error": True, "subtype": token}))
+        self.assertIsNone(got)
+        self.assertIn("claude review failed: the run ended in an error", err)
+        self.assertNotIn(token, err)
+
+    def test_a_nonzero_exit_fails_before_the_output_is_read(self):
+        self.exit.write_text("1")
+        got, err = self.review(claude_stream("ok"))
+        self.assertIsNone(got)
+        self.assertIn("claude review failed (exit 1)", err)
+
+    def test_claude_runs_with_stream_json_output(self):
+        self.review(claude_stream("ok"))
+        args = json.loads(Path(self.tmp.name, "claude.args").read_text())
+        self.assertEqual(args[args.index("--output-format") + 1], "stream-json")
+        self.assertIn("--verbose", args)
+        self.assertNotIn("text", args)
+
+    def test_the_posted_review_carries_the_label(self):
+        import io
+        self.stream.write_text(claude_stream("Nothing worth reporting.", assistant=("claude-opus-5-5", "claude-opus-4-8")))
+        bodies, events = [], []
+
+        def run(args, **kwargs):
+            bodies.append(Path(args[args.index("--body-file") + 1]).read_text())
+            return subprocess.CompletedProcess([], 0, stdout="https://github.com/o/r/pull/20#r1\n", stderr="")
+
+        with mock.patch.object(prbot, "bot_config", lambda b: {"slug": "claude-pr-gh"}), \
+             mock.patch.object(prbot, "load_config", lambda: {}), \
+             mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
+             mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
+             mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append(r) or True), \
+             mock.patch.object(prbot.subprocess, "run", run), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(prbot._post_reviews(["claude"], "test", self.pr, "diff", self.tmp.name, "post", "20",
+                                                 "o/r"), 0)
+        self.assertEqual(len(bodies), 1)
+        body = bodies[0]
+        self.assertIn("Model check", body)
+        self.assertIn("claude-opus-4-8", body)
+        self.assertLess(body.index("Model check"), body.index("<sub>Reviewed commit"))
+        self.assertEqual(events, [])   # no P1 or P2 findings
+
+    def test_a_model_named_like_a_finding_is_not_counted(self):
+        import io
+        self.stream.write_text(claude_stream("Nothing worth reporting.", assistant=("claude-opus-5-5", "P1")))
+        events = []
+        done = subprocess.CompletedProcess([], 0, stdout="https://github.com/o/r/pull/20#r1\n", stderr="")
+        with mock.patch.object(prbot, "bot_config", lambda b: {"slug": "claude-pr-gh"}), \
+             mock.patch.object(prbot, "load_config", lambda: {}), \
+             mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
+             mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
+             mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append(r) or True), \
+             mock.patch.object(prbot.subprocess, "run", lambda *a, **k: done), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(prbot._post_reviews(["claude"], "test", self.pr, "diff", self.tmp.name, "post", "20",
+                                                 "o/r"), 0)
+        self.assertEqual(events, [])
 
 
 class BackupReviewWorkflow(unittest.TestCase):

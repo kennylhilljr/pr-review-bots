@@ -147,6 +147,10 @@ prbot review 18 -R kennylhilljr/openclaw-ecc-orchestrator --route-only
 
 `--route-only` prints who wrote the PR and who will review it, without running a model or posting. Drop it to run the review and post it; use `--dry-run` to run the review and print it instead. Run from a checkout of the repository when you can, so the reviewer can read files beyond the diff.
 
+prbot reads the Claude run's stream-json output. When any part of the review, subagents included, came from a model other than the one the run started on, the posted review carries a "Model check" line above the footer naming the models. Claude Code moves to an older model when its safety checks refuse a response (seen: `claude-opus-4-8`), so the review may not be the requested model's. prbot fails the review when the output is malformed, names no model that answered, or ends in an error result.
+
+Each Claude review leaves `subagents/*.meta.json` files under `~/.claude/projects/`, even with `--no-session-persistence`. They hold the agent type and description, not review content.
+
 How the reviewer is chosen:
 
 1. `--reviewer claude|codex|both` on the command line.
