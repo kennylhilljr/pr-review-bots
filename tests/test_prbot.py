@@ -3711,7 +3711,9 @@ class BackupReviewWorkflow(unittest.TestCase):
         import textwrap
         return textwrap.dedent("".join(body))
 
-    def run_post(self, review, fake_python=False):
+    def run_post(self, review, fake_python=False, raw=None):
+        """Run the post step with {"review": review} as Claude's structured output, or with raw as given."""
+        output = json.dumps({"review": review}) if raw is None else raw
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             for sub in ("bin", "home", "rt"):
@@ -3729,7 +3731,7 @@ class BackupReviewWorkflow(unittest.TestCase):
                 env={"PATH": f"{d / 'bin'}{os.pathsep}{os.environ['PATH']}", "HOME": str(d / "home"),
                      "RUNNER_TEMP": str(d / "rt"), "GH_LOG": str(d / "gh.log"), "GH_TOKEN": "x", "REPO": "o/r",
                      "PR": "7", "SHA": "9e7cb5f291" + "0" * 30, "STALE_MINUTES": "120",
-                     "RUN_URL": "https://example.invalid/run", "REVIEW": review})
+                     "RUN_URL": "https://example.invalid/run", "STRUCTURED_OUTPUT": output})
             read = lambda p: p.read_text() if p.exists() else None
             return result, read(d / "gh.log"), read(d / "rt" / "review.md"), str(d / "rt")
 
@@ -3791,6 +3793,49 @@ class BackupReviewWorkflow(unittest.TestCase):
                                  ["pr", "review", "7", "-R", "o/r", "--comment", "--body-file", rt + "/review.md"])
                 self.assertTrue(md.startswith(s + "\n\n"))
                 self.assertIn("Backup review of commit `9e7cb5f291`", md)
+
+    def test_post_step_refuses_missing_or_malformed_output_without_calling_gh(self):
+        # Issue 59: the Claude step failed with no structured output, and fromJSON('') in the step's env broke the
+        # template ("Error reading JToken from JsonReader") and hid that. The script now parses the output. The
+        # incident's output was empty; the malformed cases are synthetic.
+        cases = {"": "returned no structured output", " \n": "returned no structured output",
+                 '{"review": "P1 secret-ish text"': "is not JSON",
+                 "Claude did not return structured output": "is not JSON",
+                 "null": "is not a JSON object", '["P1 secret-ish text"]': "is not a JSON object",
+                 '"P1 secret-ish text"': "is not a JSON object", "3": "is not a JSON object",
+                 "{}": 'has no "review" text', '{"text": "P1 secret-ish text"}': 'has no "review" text',
+                 '{"review": ["P1 secret-ish text"]}': 'has no "review" text', '{"review": 1}': 'has no "review" text',
+                 '{"review": ""}': 'has no "review" text', '{"review": " \\n\\t"}': 'has no "review" text'}
+        for raw, why in cases.items():
+            with self.subTest(raw=raw):
+                result, log, md, _ = self.run_post(None, raw=raw)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(log)
+                self.assertIsNone(md)
+                self.assertIn(f"::error::The review was not posted because the Claude step", result.stdout)
+                self.assertIn(why, result.stdout)
+                self.assertNotIn("secret-ish", result.stdout + result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_post_step_keeps_the_review_text_exactly(self):
+        review = "P2 `app.py:3` naïve check → 修正\n\n$(touch pwned) `touch pwned2` ${HOME} \\n '\"\n- item"
+        result, log, md, rt = self.run_post(review)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([l for l in log.splitlines() if l == "review"]), 1)
+        self.assertTrue(md.startswith(review + "\n\n---\n<sub>Backup review of commit `9e7cb5f291`"))
+        self.assertTrue(md.endswith("after 120 minutes. [Run](https://example.invalid/run)</sub>\n"))
+        self.assertFalse(Path(rt).parent.joinpath("pwned").exists())
+        self.assertFalse(Path(rt).parent.joinpath("pwned2").exists())
+
+    def test_post_step_reads_structured_output_without_fromjson(self):
+        # GitHub evaluates a step's env before its if, so any fromJSON of the output there breaks on empty output
+        text = self.WORKFLOW.read_text()
+        step = text[text.index("      - name: Post the review as claude[bot]\n"):]
+        self.assertNotIn("fromJSON(steps.claude", text)
+        self.assertIn("          STRUCTURED_OUTPUT: ${{ steps.claude.outputs.structured_output }}\n", step)
+        self.assertIn("        if: env.SKIP != '1'\n", step)
+        self.assertNotIn("structured_output != ''", text)
+        self.assertNotIn("$REVIEW", step)
 
     def test_post_step_fails_closed_when_the_scan_cannot_run(self):
         result, log, md, _ = self.run_post("No findings.", fake_python=True)
