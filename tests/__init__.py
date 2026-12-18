@@ -13,5 +13,6 @@ TMP = tempfile.mkdtemp(prefix="prbot-tests-", dir=base)
 os.environ["PRBOT_CONFIG_DIR"] = f"{TMP}/config"
 os.environ["PRBOT_QUEUE_DIR"] = f"{TMP}/queue"
 os.environ["PRBOT_OPENCLAW_EVENTS"] = f"{TMP}/openclaw-events.jsonl"
+os.environ["PRBOT_ATTENTION_FALLBACK"] = f"{TMP}/attention-fallback.jsonl"
 
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)

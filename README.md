@@ -25,11 +25,11 @@ Both Apps are registered and installed on all of `kennylhilljr`'s repositories, 
 | `prbot review` with Codex reviewing | Built, but not yet seen end to end. The first run stopped at a Codex usage limit. |
 | Claude Code guard hook | Installed and blocking direct posts. |
 | Codex CLI `gh` shim | Built and tested locally; not yet used in a live Codex session. |
-| `prbot watch` (automatic reviews) | Live: launchd runs it every 5 minutes across all 21 repos. |
-| `prbot watch --from-queue` (event-driven reviews) | Built and tested; the queue job and hourly backstop in `integrations/launchd/` are not installed yet. |
+| `prbot watch` (automatic reviews) | Live: launchd runs the full pass across all 21 repos. The installed job still has `StartInterval` 300 (every 5 minutes), left from `install-watch.sh`; the plist template in `integrations/launchd/` says 3600 (hourly). To make the installed job hourly, redo the Install steps in `integrations/launchd/README.md`. |
+| `prbot watch --from-queue` (event-driven reviews) | Live: the queue job from `integrations/launchd/` is installed, and its plist matches the template. The backstop job is installed too, but at the 5-minute interval described above. |
 | `cross-review` skill | Linked into `~/.claude/skills` and `~/.codex/skills`. |
 | `prbot git` (push as a bot) | Live for both bots, with Contents write. |
-| OpenClaw | Reviews with P1 or P2 findings appear in OpenClaw as `attention.required` under the `github` run, written through the orchestrator runtime's event writer. Each reason starts with the bot it comes from, such as `[claude-pr-gh] review findings: owner/repo#20`, because all bots share one Slack identity; a reason without such a tag gets `[prbot]`. Skipped quietly if the runtime is not installed. |
+| OpenClaw | Reviews with P1 or P2 findings appear in OpenClaw as `attention.required` under the `github` run, written through the orchestrator runtime's event writer. Each reason starts with the bot it comes from, such as `[claude-pr-gh] review findings: owner/repo#20`, because all bots share one Slack identity; a reason without such a tag gets `[prbot]`. When the runtime is missing or the write fails, the event is appended as one JSON line to `~/.local/state/github-events/attention-fallback.jsonl` (set `PRBOT_ATTENTION_FALLBACK` to move it), so the alert is not lost; an event whose text looks like a secret keeps its reason and loses its detail. An event file that reaches the 24th deferral and moves to `DIR-rejected` also sends one alert. |
 | Backup review (GitHub Actions) | Installed on the six repos the worker bots code in. See [Backup review when the Mac is offline](#backup-review-when-the-mac-is-offline). |
 
 ## Architecture
@@ -38,7 +38,7 @@ Both Apps are registered and installed on all of `kennylhilljr`'s repositories, 
 flowchart LR
     CC["Claude Code"] --> GUARD["Guard hook"]
     CX["Codex CLI"] --> SHIM["gh shim"]
-    WATCH["prbot watch, every 5 minutes"] --> PRBOT["prbot"]
+    WATCH["prbot watch, full pass"] --> PRBOT["prbot"]
     YOU["prbot review, run by you"] --> PRBOT
     GUARD --> PRBOT
     SHIM --> PRBOT
@@ -173,8 +173,10 @@ How a pass behaves:
 
 - It finds earlier reviews from the "Reviewed commit" line in each bot review, so it never reviews the same commit twice, even after a restart.
 - It runs at most 3 reviews per pass; the rest wait for the next pass.
+- Once every reviewer has reviewed a commit, the PR's state entry gets `done` and the labels it had then. Later passes skip it after the one `gh pr list` call, which returns its labels, so a finished PR costs no more API calls until a push or a label change. A dry run, a skipped PR, a review that failed or waits for the limit or the retry delay, and a missing bot never set it.
 - A PR it can't attribute is skipped and logged once, with the command to review it by hand. Its labels are read again on every run, so adding `agent:claude` or `agent:codex` later starts the review without a new commit.
 - A review that fails, for example on a usage limit, is retried an hour later.
+- Each failed review adds 1 to `fail_n` in that commit's state entry, which also keeps `first_failed`. The third failure of one commit sends one `attention.required` event to OpenClaw (reason `review failing: owner/repo#12`), so a review that keeps failing is noticed. A later success removes both fields. A run that saw a failed review exits 2; launchd has no `KeepAlive` on either job, so the exit code only shows in `launchctl print` and nothing restarts.
 - A review that runs longer than 900 seconds is stopped, along with every process it started, and counts as failed, so one stuck reviewer cannot hold up the PRs behind it. Set `PRBOT_REVIEW_TIMEOUT` (whole seconds) to change the limit. `prbot watch` and `prbot review` check it when they start and exit 2 with a message naming the variable if it is not a positive whole number; other commands ignore it.
 - Only one watch run works at a time. A run that finds the lock (`~/.config/prbot/watch.lock`) taken logs that and exits 0 without looking at the queue. A queue run holds the lock from checking the queue directory to its last move, and the hourly pass holds it until it has moved the deferred files back, so the queue job launched by those files waits for its next relaunch.
 
@@ -281,7 +283,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 | `prbot gh <bot> [-R owner/repo] -- <gh args>` | Runs `gh` with a one-repo App token. | `gh`'s own code, or 2 |
 | `prbot git <bot> [-R owner/repo] -- <git args>` | Runs `git` as the bot; push gets a one-repo contents-write token, fetch and pull a contents-read one; with a token git uses only https and runs no hooks, filters or other configured programs. | `git`'s own code, or 2 |
 | `prbot review <pr> [-R owner/repo] [--reviewer claude\|codex\|both] [--dry-run\|--route-only]` | Routes, runs and posts a cross-review. | 0, 2 on error, 3 when the author is unclear |
-| `prbot watch [--dry-run] [--limit N] [--baseline] [--from-queue DIR]` | One pass of automatic reviews over open PRs, or over the PRs named in the event files in `DIR`. | 0, or 2 (with `--from-queue`, also when a PR failed) |
+| `prbot watch [--dry-run] [--limit N] [--baseline] [--from-queue DIR]` | One pass of automatic reviews over open PRs, or over the PRs named in the event files in `DIR`. | 0, or 2 when a lookup, a PR read or a review failed |
 | `prbot classify -- <gh args>` | Used by the hook and shim. Prints write or read on stdout. | 0 if the call posts PR feedback, 1 if it does not (other writes included), 4 when it can't decide (for example an unreadable config) or the call is off the shim's gh safe list (an alias, an extension, `gh alias set`, `gh extension exec`) |
 
 `<bot>` is `claude` or `codex`. `<pr>` is a number or a PR URL.
