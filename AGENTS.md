@@ -73,7 +73,7 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 
 **Watch and the event queue**
 - Config, watch state, sweep times and rewritten event files are written with `write_json_atomic`.
-- `watch_pr` skips a PR opened by an account in `skip_authors` (`watch_skip_authors`, default `DEFAULT_SKIP_AUTHORS`), or already skipped on the same head commit, without reading it, unless the listed labels include an `agent:*` or `review:*` label (`asks_for_review`). Callers that want this pass `author` and `labels` in the PR dict.
+- `watch_pr` skips a PR opened by an account in `skip_authors` (`watch_skip_authors`, default `DEFAULT_SKIP_AUTHORS`), or already skipped on the same head commit, without reading it, unless the listed labels include an `agent:claude`, `agent:codex`, `review:claude` or `review:codex` label (`asks_for_review`; other labels don't change routing). Callers that want this pass `author` and `labels` in the PR dict.
 - A sweep time is recorded for a repository only when every PR there came out `done` or `later`, so a sweep is never dropped as covered while a PR in it is still owed a review.
 - In `cmd_watch_queue`, a PR event is deleted when its PR is done, left in the queue when it is over the run's limit, and deferred when the repository lookup or the review failed or has to wait, or when its repo is missing from an incomplete bot inventory. It is rejected only when it is malformed or not an event file, names a repo missing from a complete bot inventory, or its deferral count reaches `MAX_ATTEMPTS`.
 - Once it has the lock, `cmd_watch` holds `watch_lock` for the rest of the run: across `cmd_watch_queue` for a queue run, and across the full pass and `requeue_deferred` otherwise.

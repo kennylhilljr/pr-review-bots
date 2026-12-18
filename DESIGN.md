@@ -513,7 +513,8 @@ without a log line. Ops already reviews its own PRs with a cross-model Codex
 review before merging, and lands Dependabot PRs after the same checks, so a
 prbot review adds nothing; logging them once per commit made up most of the
 watch log. The author comes from the PR list, so the skip costs no extra
-read. An `agent:*` or `review:*` label still asks for a review, and
+read. An `agent:claude`,
+`agent:codex`, `review:claude` or `review:codex` label still asks for a review, and
 `watch_skip_authors` in the config replaces the list. A PR skipped as unclear
 is also not read again on the same commit unless the list shows such a label,
 because only a label or a new commit can change the answer.

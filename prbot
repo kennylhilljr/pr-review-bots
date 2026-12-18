@@ -2670,8 +2670,8 @@ def watch_log(msg):
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
 
-# PRs opened by these accounts are skipped by watch without a log line, unless an agent:* or review:* label asks
-# for a review. Ops reviews and merges its own PRs with a cross-model check, and Dependabot PRs are landed by the
+# PRs opened by these accounts are skipped by watch without a log line, unless an agent:claude, agent:codex,
+# review:claude or review:codex label asks for a review. Ops reviews and merges its own PRs with a cross-model check, and Dependabot PRs are landed by the
 # ops dependency task, so a prbot review adds nothing. Set "watch_skip_authors" in the config to change the list.
 DEFAULT_SKIP_AUTHORS = ("openclaw-ops-assist[bot]", "dependabot[bot]")
 LOCK_NOTE_EVERY = 3600   # seconds between "another watch run holds the lock" lines
