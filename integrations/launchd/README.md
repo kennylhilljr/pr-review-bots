@@ -7,7 +7,7 @@ Two jobs review PRs on Kenny's Mac:
 | `com.kennylhilljr.prbot-watch-queue` | `prbot watch --from-queue ~/.local/state/github-events/prbot` | Whenever the OpenClaw GitHub event router drops a file in that directory, at most once a minute (`ThrottleInterval` 60) |
 | `com.kennylhilljr.prbot-watch` | `prbot watch` | Every hour (`StartInterval` 3600), as a backstop for missed events |
 
-Both write to `~/Library/Logs/prbot-watch.log`. They share a lock file next to the watch state, so when they overlap the second one logs that the lock is held and exits; queue files stay for its next run.
+Both write to `~/Library/Logs/prbot-watch.log`. They share a lock file next to the watch state, so when they overlap the second one exits, logging that the lock is held at most once an hour; queue files stay for its next run.
 
 launchd restarts the queue job for as long as anything is in the queue directory, so a queue run leaves only the files of PRs held back by its per-run limit. Each run reviews at least one PR, so a burst drains with one relaunch about every minute. Three directories sit side by side in `~/.local/state/github-events/`:
 

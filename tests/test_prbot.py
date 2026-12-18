@@ -1916,6 +1916,7 @@ class Watch(unittest.TestCase):
     """One fake repo with a PR for each case the watcher has to decide."""
     SHA = {1: "a" * 40, 2: "b" * 40, 3: "c" * 40, 4: "d" * 40, 5: "e" * 40}
     VIEW = {1: PR15, 2: PR15, 3: PR18, 4: PR13, 5: PR15}
+    LIST_EXTRA = {}   # number -> extra `gh pr list` fields (author, labels) for that PR
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1929,6 +1930,7 @@ class Watch(unittest.TestCase):
         prbot.gh_read = self.fake_gh
         self.reviews = {3: [["codex-pr-gh[bot]", "### Codex review\n<sub>Reviewed commit `" + "c" * 10 + "` · posted</sub>"]]}
         self.runs, self.reviews_fail = [], False  # not self.fail, which would hide TestCase.fail
+        self.viewed = []  # PR numbers read with `gh pr view --json labels,commits`
 
         def fake_review(n, repo, mode, only):
             self.runs.append((int(n), only[0]))
@@ -1943,8 +1945,10 @@ class Watch(unittest.TestCase):
 
     def fake_gh(self, args):
         if args[:2] == ["pr", "list"]:
-            return json.dumps([{"number": n, "isDraft": n == 1, "headRefOid": s} for n, s in self.SHA.items()])
+            return json.dumps([{"number": n, "isDraft": n == 1, "headRefOid": s, **self.LIST_EXTRA.get(n, {})}
+                               for n, s in self.SHA.items()])
         if args[:2] == ["pr", "view"]:
+            self.viewed.append(int(args[2]))
             return json.dumps(self.VIEW[int(args[2])])
         if args[0] == "api":
             n = int(args[1].split("/")[4])
@@ -2090,10 +2094,88 @@ class Watch(unittest.TestCase):
         self.assertIn((4, "codex"), self.runs)
         self.assertNotIn("skipped", log)
 
+    OPS = {"author": {"is_bot": True, "login": "app/openclaw-ops-assist"}, "labels": [{"name": "size/S"}]}
+    DEPENDABOT = {"author": {"is_bot": True, "login": "app/dependabot"}, "labels": []}
+    HUMAN = {"author": {"is_bot": False, "login": "someone"}, "labels": []}
+
+    def test_ops_bot_and_dependabot_prs_are_skipped_quietly(self):
+        # issue 61: ops-bot PRs (with claude commits, so they used to get a review) and Dependabot PRs
+        # filled the log with skip lines; ops already reviews and lands both
+        self.LIST_EXTRA = {2: self.OPS, 4: self.DEPENDABOT, 5: self.HUMAN}
+        log = self.run_pass(limit=5)
+        self.assertEqual(self.runs, [(5, "claude")])
+        self.assertNotIn("#2@", log)
+        self.assertNotIn("#4@", log)
+        self.assertNotIn(2, self.viewed)  # the author alone decides; nothing more is read
+        self.assertNotIn(4, self.viewed)
+        state = json.loads(prbot.WATCH_STATE.read_text())
+        self.assertEqual(state["o/r#2@" + "b" * 10], {"skipped": "opened by openclaw-ops-assist[bot]"})
+
+    def test_agent_or_review_label_overrides_the_author_skip(self):
+        self.LIST_EXTRA = {2: dict(self.OPS, labels=[{"name": "agent:codex"}]),
+                           5: dict(self.DEPENDABOT, labels=[{"name": "review:codex"}])}
+        self.VIEW = {**self.VIEW, 5: dict(PR15, labels=[{"name": "review:codex"}])}
+        self.run_pass(limit=5)
+        self.assertEqual(sorted(self.runs), [(2, "claude"), (5, "codex")])
+
+    def test_skip_authors_come_from_the_config(self):
+        prbot.load_config = lambda: {"claude": {"slug": "claude-pr-gh"}, "codex": {"slug": "codex-pr-gh"},
+                                     "watch_skip_authors": ["openclaw-ops-assist[bot]"]}
+        self.LIST_EXTRA = {2: self.DEPENDABOT, 5: self.OPS}
+        self.run_pass(limit=5)
+        self.assertEqual(self.runs, [(2, "claude")])  # Dependabot opted back in; the ops PR still skipped
+
+    def test_skip_is_remembered_per_head_commit(self):
+        # issue 61: a skipped PR was fetched and evaluated again on every pass
+        self.LIST_EXTRA = {4: self.HUMAN}
+        log = self.run_pass(limit=5)
+        self.assertIn("o/r#4@dddddddddd: skipped, can't tell who wrote it", log)  # human PRs still get the hint
+        self.assertEqual(self.viewed.count(4), 1)
+        self.run_pass(limit=5)
+        self.assertEqual(self.viewed.count(4), 1)  # same commit, no new label: not read again
+        self.LIST_EXTRA = {4: dict(self.HUMAN, labels=[{"name": "agent:claude"}])}
+        self.VIEW = {**self.VIEW, 4: dict(PR13, labels=[{"name": "agent:claude"}])}
+        self.run_pass(limit=5)
+        self.assertEqual(self.viewed.count(4), 2)
+        self.assertIn((4, "codex"), self.runs)
+        self.LIST_EXTRA, self.SHA = {4: self.HUMAN}, {**self.SHA, 4: "9" * 40}  # label gone, new push
+        self.VIEW = {**self.VIEW, 4: PR13}
+        log = self.run_pass(limit=5)
+        self.assertEqual(self.viewed.count(4), 3)
+        self.assertIn("o/r#4@9999999999: skipped", log)
+
+    def test_skip_on_author_is_reconsidered_when_the_config_changes(self):
+        self.LIST_EXTRA = {5: self.DEPENDABOT}
+        self.run_pass(limit=5)
+        self.assertNotIn((5, "claude"), self.runs)
+        prbot.load_config = lambda: {"claude": {"slug": "claude-pr-gh"}, "codex": {"slug": "codex-pr-gh"},
+                                     "watch_skip_authors": []}
+        self.run_pass(limit=5)
+        self.assertIn((5, "claude"), self.runs)
+
+    def test_lock_held_is_logged_at_most_once_an_hour(self):
+        import fcntl, os, time
+        with open(prbot.WATCH_STATE.with_name("watch.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            logs = [self.run_pass(limit=5) for _ in range(3)]
+            self.assertEqual(sum(l.count("holds the lock") for l in logs), 1)
+            marker = prbot.WATCH_STATE.with_name("watch.lock-noted")
+            old = time.time() - prbot.LOCK_NOTE_EVERY - 1
+            os.utime(marker, (old, old))
+            self.assertIn("holds the lock", self.run_pass(limit=5))
+        self.assertEqual(self.runs, [])
+
+    def test_author_login_forms(self):
+        self.assertEqual(prbot.author_login({"login": "app/dependabot"}), "dependabot[bot]")
+        self.assertEqual(prbot.author_login({"login": "Dependabot[bot]"}), "dependabot[bot]")
+        self.assertEqual(prbot.author_login({"login": "kenny"}), "kenny")
+        for bad in (None, {}, {"login": None}, {"login": ""}, "app/dependabot"):
+            self.assertIsNone(prbot.author_login(bad))
+
 
 class WatchQueue(unittest.TestCase):
     """watch --from-queue over the same fake repo as Watch, plus PR 6 (closed) and PR 9 (unreadable)."""
-    SHA, VIEW = Watch.SHA, Watch.VIEW
+    SHA, VIEW, LIST_EXTRA = Watch.SHA, Watch.VIEW, Watch.LIST_EXTRA
     tearDown = Watch.tearDown
     CLOSED = {6}
 
@@ -2120,7 +2202,8 @@ class WatchQueue(unittest.TestCase):
             if n == 9:
                 prbot.die("gh pr view 9 failed: HTTP 502")
             return json.dumps({"number": n, "state": "CLOSED" if n in self.CLOSED else "OPEN",
-                               "isDraft": n == 1, "headRefOid": self.SHA.get(n, "6" * 40)})
+                               "isDraft": n == 1, "headRefOid": self.SHA.get(n, "6" * 40),
+                               **self.LIST_EXTRA.get(n, {})})
         return Watch.fake_gh(self, args)
 
     def event(self, number, event="opened", repo="o/r", **extra):
@@ -2803,6 +2886,72 @@ class WatchQueue(unittest.TestCase):
         self.assertIn("sweep is over this run's limit", log)
         code, log = self.run_queue(limit=1)
         self.assertEqual((code, self.runs, self.left()), (0, [(2, "claude"), (5, "claude")], []))
+
+    def backdate(self, name, seconds):
+        import os, time
+        t = time.time() - seconds
+        os.utime(Path(self.queue, name), (t, t))
+
+    def test_sweeps_covered_by_a_later_listing_are_dropped_without_a_pass(self):
+        # issue 61: every queued sweep made a full pass even when a pass had just listed the same repos
+        prbot.installed_repos = lambda bot: {"o/r", "o/other"}
+        self.sweep(None, name="sweep-1.json")
+        self.backdate("sweep-1.json", 120)
+        code, log = self.run_queue(limit=5)
+        self.assertEqual((code, self.listed, self.left()), (0, ["o/other", "o/r"], []))
+        for name in ("sweep-2.json", "sweep-3.json"):  # a burst written before that pass started
+            self.sweep(None, name=name)
+            self.backdate(name, 60)
+        code, log = self.run_queue(limit=5)
+        self.assertEqual((code, self.listed, self.left()), (0, ["o/other", "o/r"], []))
+        self.assertIn("queue: 2 sweep files already covered by a pass that started after they arrived", log)
+        self.assertNotIn("queue: sweep of", log)
+
+    def test_a_new_sweep_rescans_only_the_repos_not_listed_since(self):
+        prbot.installed_repos = lambda bot: {"o/r", "o/other"}
+        self.sweep("o/r", name="sweep-1.json")
+        self.backdate("sweep-1.json", 120)
+        self.run_queue(limit=5)
+        self.sweep(None, name="sweep-2.json")
+        self.backdate("sweep-2.json", 60)
+        code, log = self.run_queue(limit=5)
+        self.assertEqual((code, self.listed, self.left()), (0, ["o/r", "o/other"], []))
+        self.assertIn("queue: sweep of o/other", log)
+        self.sweep("o/r", name="sweep-3.json")  # written now, after the last listing: o/r is swept again
+        code, log = self.run_queue(limit=5)
+        self.assertEqual(self.listed[-1:], ["o/r"])
+
+    def test_a_listing_with_work_left_does_not_cover_later_sweeps(self):
+        self.sweep(None, name="sweep-1.json")
+        self.backdate("sweep-1.json", 120)
+        self.run_queue(limit=1)  # PR 5 is held back by the limit, so o/r is not recorded as covered
+        self.assertFalse(prbot.sweep_times_path().exists())
+        code, log = self.run_queue(limit=1)
+        self.assertEqual((code, self.runs, self.left()), (0, [(2, "claude"), (5, "claude")], []))
+
+    def test_full_pass_records_sweep_times(self):
+        import io
+        from contextlib import redirect_stdout
+        with redirect_stdout(io.StringIO()):
+            prbot.cmd_watch(limit=5)
+        self.assertEqual(set(prbot.load_sweep_times()), {"o/r"})
+        self.sweep(None, name="sweep-1.json")
+        self.backdate("sweep-1.json", 30)
+        self.listed.clear()
+        code, log = self.run_queue(limit=5)
+        self.assertEqual((code, self.listed, self.left()), (0, [], []))
+
+    def test_damaged_sweep_times_mean_none(self):
+        for text in ("not json", "[]", json.dumps({"o/r": "soon", "bad name": 1, "o/x": True})):
+            prbot.sweep_times_path().write_text(text)
+            self.assertEqual(prbot.load_sweep_times(), {})
+
+    def test_queue_event_for_an_ops_bot_pr_is_deleted_quietly(self):
+        self.LIST_EXTRA = {2: Watch.OPS}
+        self.event(2)
+        code, log = self.run_queue(limit=5)
+        self.assertEqual((code, self.runs, self.left()), (0, [], []))
+        self.assertNotIn("#2@", log)
 
     def test_pr_events_run_before_the_sweep_and_are_not_reviewed_twice(self):
         self.sweep(None)
@@ -4753,6 +4902,9 @@ class ClassifyCli(unittest.TestCase):
             "missing owner": (json.dumps({"claude": {"slug": "claude-pr-gh"}}), '"claude".owner is not a non-empty string'),
             "bot entry not an object": (json.dumps({"codex": []}), '"codex" is not a JSON object'),
             "string flag": (json.dumps({"codex_triggers_as_bot": "false"}), "codex_triggers_as_bot is not true or false"),
+            "skip authors not a list": (json.dumps({"watch_skip_authors": "dependabot[bot]"}),
+                                        "watch_skip_authors is not a list of logins"),
+            "skip author empty": (json.dumps({"watch_skip_authors": [""]}), "watch_skip_authors is not a list of logins"),
             "dangling symlink": (None, "a symlink to a file that does not exist"),
         }
         cases["huge integer"] = ('{"x": ' + "9" * 5000 + "}", "not valid JSON")  # refused on every Python
