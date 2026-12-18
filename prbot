@@ -2554,6 +2554,7 @@ def count_findings(review_text):
 WATCH_STATE = CONFIG_DIR / "watch-state.json"
 WATCH_LIMIT = 3          # model runs per pass, so a backlog can't start a burst of reviews
 RETRY_AFTER = 3600       # seconds before retrying a reviewer that failed (usage limit, outage)
+FAIL_ALERT_AT = 3        # failed reviews of one commit before OpenClaw is told, once
 REVIEWED = re.compile(r"Reviewed commit `([0-9a-f]{7,40})`")
 
 
@@ -2587,7 +2588,8 @@ STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
     "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>,
-    "done": true, "done_labels": ["agent:claude"]}. done says every reviewer has reviewed this commit; done_labels
+    "done": true, "done_labels": ["agent:claude"], "fail_n": 2, "first_failed": <unix time>}. fail_n counts the
+    failed reviews of this commit and first_failed is when the first one failed. done says every reviewer has reviewed this commit; done_labels
     are the PR's labels (sorted, lower case) when it was set, because a label added later can ask for a review."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
@@ -2603,6 +2605,12 @@ def state_entry_problem(key, entry, now):
         elif k == "done":
             if v is not True:
                 return "done is not true"
+        elif k == "fail_n":
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                return "fail_n is not a whole number of 1 or more"
+        elif k == "first_failed":
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 < v <= now + 86400:
+                return "first_failed is not a plausible time"
         elif k == "done_labels":
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 return "done_labels is not a list of strings"
@@ -2787,8 +2795,17 @@ def watch_pr(repo, p, state, seen, ctx):
             entry[f"failed_{r}"] = time.time()
             log(f"{key}: {r} review failed; retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
+            entry["fail_n"] = entry.get("fail_n", 0) + 1
+            entry.setdefault("first_failed", entry[f"failed_{r}"])
+            if entry["fail_n"] == FAIL_ALERT_AT:  # exactly once per commit: later failures only raise the count
+                openclaw_attention(f"review failing: {repo}#{n}",
+                                   {"repo": repo, "number": n, "commit": sha[:10], "reviewer": r,
+                                    "failed_reviews": entry["fail_n"], "first_failed": entry["first_failed"],
+                                    "state": "the review failed 3 times; read the watch log or review it by hand"})
     if result == "done" and not owed and not ctx["dry_run"] and p.get("labels") is not None:
         entry["done"], entry["done_labels"] = True, label_names(p)
+        entry.pop("fail_n", None)  # a later success ends the count for this commit
+        entry.pop("first_failed", None)
     else:
         entry.pop("done", None)
         entry.pop("done_labels", None)
@@ -2874,7 +2891,7 @@ def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
         state = load_watch_state(dry_run)
         seen = {}
         ctx = watch_setup(dry_run, limit, baseline)
-        _, unlisted = watch_repos(set().union(*ctx["installed"].values()), state, seen, ctx)
+        outcomes, unlisted = watch_repos(set().union(*ctx["installed"].values()), state, seen, ctx)
         if not dry_run:
             if ctx["gaps"]:  # some repos were never looked at, so nothing can be called closed: merge, don't prune
                 state.update(seen)
@@ -2884,7 +2901,9 @@ def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
             save_watch_state(seen)
         runs = ctx["runs"]
         watch_log(f"pass done: {runs} review{'s' if runs != 1 else ''} {'planned' if dry_run else 'run'}")
-        code = 2 if ctx["lookup_failed"] else 0
+        # 2 when a lookup or a PR's read or review failed. launchd has no KeepAlive on either job, so an exit code
+        # only shows in `launchctl print`; it starts nothing again, and the lock is released when this returns.
+        code = 2 if ctx["lookup_failed"] or "failed" in outcomes else 0
         if not dry_run:
             qdir, why = checked_queue_dir(QUEUE_DIR)
             if qdir is None:  # the pass itself still ran; only the requeue is refused

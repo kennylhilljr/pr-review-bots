@@ -2172,6 +2172,101 @@ class Watch(unittest.TestCase):
         for bad in ({"done": False}, {"done": 1}, {"done_labels": "x"}, {"done_labels": [1]}):
             self.assertIsNotNone(prbot.state_entry_problem("o/r#1@" + "a" * 10, bad, now))
 
+    def attention_events(self):
+        events = []
+        patcher = mock.patch.object(prbot, "openclaw_attention", lambda r, d: events.append((r, d)) or True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return events
+
+    def fail_pass(self, now=None):
+        """A pass in which every review fails; one hour on each time, so the retry delay has run out."""
+        import io
+        from contextlib import redirect_stdout
+        with redirect_stdout(io.StringIO()):
+            return prbot.cmd_watch(limit=5)
+
+    def test_third_failed_review_of_a_commit_alerts_once(self):
+        events = self.attention_events()
+        self.reviews_fail = True
+        real_time, offset = prbot.time.time, [0]
+        with mock.patch.object(prbot.time, "time", lambda: real_time() + offset[0]):
+            for n in range(1, 6):
+                code = self.fail_pass()
+                self.assertEqual(code, 2)
+                key = "o/r#2@" + "b" * 10
+                self.assertEqual(self.state()[key]["fail_n"], n)
+                self.assertEqual(len(events), 2 if n >= 3 else 0, n)  # PR 2 and PR 5, once each
+                offset[0] += prbot.RETRY_AFTER + 1
+        reason, detail = next(e for e in events if e[0] == "review failing: o/r#2")
+        self.assertEqual(reason, "review failing: o/r#2")
+        self.assertEqual((detail["commit"], detail["failed_reviews"], detail["reviewer"]), ("b" * 10, 3, "claude"))
+        first = self.state()["o/r#2@" + "b" * 10]["first_failed"]
+        self.assertEqual(detail["first_failed"], first)
+        self.assertLess(first, real_time() + 60)  # the time of the first failure, not the latest (an hour later)
+        self.assertEqual(len(events), 2)  # nothing after the third failure: the 4th and 5th stay quiet
+        self.assertEqual(sorted(e[0] for e in events), ["review failing: o/r#2", "review failing: o/r#5"])
+
+    def test_retry_delay_failures_do_not_count(self):
+        events = self.attention_events()
+        self.reviews_fail = True
+        for _ in range(4):
+            self.fail_pass()  # no time passes, so the retries wait and only the first failure counts
+        self.assertEqual(self.state()["o/r#2@" + "b" * 10]["fail_n"], 1)
+        self.assertEqual(events, [])
+
+    def test_a_new_commit_starts_a_new_count(self):
+        self.attention_events()
+        self.reviews_fail = True
+        self.fail_pass()
+        self.SHA = {**self.SHA, 2: "f" * 40}
+        self.fail_pass()
+        state = self.state()
+        self.assertEqual(state["o/r#2@" + "f" * 10]["fail_n"], 1)
+        self.assertNotIn("o/r#2@" + "b" * 10, state)  # the old commit is no longer open
+
+    def test_success_clears_the_failure_count(self):
+        self.attention_events()
+        self.reviews_fail = True
+        self.fail_pass()
+        self.reviews_fail = False
+        entry = self.state()["o/r#2@" + "b" * 10]
+        entry["failed_claude"] = 1.0  # long ago: the retry delay has run out
+        prbot.WATCH_STATE.write_text(json.dumps({"o/r#2@" + "b" * 10: entry}))
+        self.assertEqual(self.fail_pass(), 0)
+        entry = self.state()["o/r#2@" + "b" * 10]
+        self.assertEqual(entry["done"], True)
+        self.assertNotIn("fail_n", entry)
+        self.assertNotIn("first_failed", entry)
+
+    def test_watch_exits_2_when_a_review_failed_and_0_when_none_did(self):
+        self.attention_events()
+        self.assertEqual(self.fail_pass(), 0)
+        prbot.WATCH_STATE.unlink()
+        self.reviews_fail = True
+        self.assertEqual(self.fail_pass(), 2)
+        self.assertTrue(prbot.WATCH_STATE.exists())  # state is still saved before the nonzero exit
+
+    def test_failed_run_still_requeues_deferred_files_and_frees_the_lock(self):
+        self.attention_events()
+        deferred = prbot.QUEUE_DIR.parent / (prbot.QUEUE_DIR.name + "-deferred")
+        deferred.mkdir(parents=True)
+        (deferred / "20261103T141502123Z-x.json").write_text("{}")
+        self.reviews_fail = True
+        self.assertEqual(self.fail_pass(), 2)
+        self.assertTrue((prbot.QUEUE_DIR / "20261103T141502123Z-x.json").exists())
+        lock = prbot.watch_lock()
+        self.assertIsNotNone(lock)
+        lock.close()
+
+    def test_failure_fields_are_validated(self):
+        now = __import__("time").time()
+        key = "o/r#1@" + "a" * 10
+        self.assertIsNone(prbot.state_entry_problem(key, {"fail_n": 2, "first_failed": now - 5}, now))
+        for bad in ({"fail_n": 0}, {"fail_n": True}, {"fail_n": "2"}, {"first_failed": 0}, {"first_failed": now + 9 * 86400},
+                    {"first_failed": float("nan")}):
+            self.assertIsNotNone(prbot.state_entry_problem(key, bad, now), bad)
+
     def test_queue_path_without_labels_in_the_view_still_works(self):
         self.assertEqual(prbot.label_names({}), [])
         self.assertEqual(prbot.label_names({"labels": [{"name": "B"}, {"name": "a"}]}), ["a", "b"])
