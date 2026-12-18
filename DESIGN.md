@@ -493,7 +493,7 @@ Code plugins, and because one run keeps each review inside the timeout.
 
 ## Reviews as PRs come in
 
-`prbot watch` runs every 5 minutes from a launchd job on Kenny's Mac rather
+`prbot watch` runs from launchd jobs on Kenny's Mac rather
 than in GitHub Actions. Running locally reuses the Claude and Codex logins
 Kenny already pays for; Actions would need API keys for both and bill
 separately. The cost is that reviews only happen while the Mac is awake.
@@ -507,6 +507,17 @@ unclear (so they are logged once; their labels are still read on every run)
 and reviewers that failed (retried after an hour). A pass runs at most 3 reviews, so a backlog of open PRs cannot start a
 burst of model runs. `--baseline` marks the commits open at install time as
 seen, for starting from now instead of reviewing old PRs.
+
+PRs opened by `openclaw-ops-assist[bot]` and `dependabot[bot]` are skipped
+without a log line. Ops already reviews its own PRs with a cross-model Codex
+review before merging, and lands Dependabot PRs after the same checks, so a
+prbot review adds nothing; logging them once per commit made up most of the
+watch log. The author comes from the PR list, so the skip costs no extra
+read. An `agent:claude`,
+`agent:codex`, `review:claude` or `review:codex` label still asks for a review, and
+`watch_skip_authors` in the config replaces the list. A PR skipped as unclear
+is also not read again on the same commit unless the list shows such a label,
+because only a label or a new commit can change the answer.
 
 Polling every 5 minutes means up to 5 minutes of delay and 288 full scans a
 day. The replacement is event-driven: OpenClaw's GitHub event router drops one
@@ -550,13 +561,21 @@ kind of PR outcome separately, so a sweep stays in the queue whenever any PR
 hit the limit; a review ran in that run, and each review either posts or
 records a failure, so the next run starts further along.
 
+The router writes a sweep for many events, and a full pass takes minutes when
+it runs reviews, so dozens of sweeps used to queue up behind one pass and each
+later run swept everything again. Each pass now records when it listed a
+repository, provided nothing was left owing there (no PR held by the limit or
+failed). A sweep file written before that listing started is already covered,
+so a queue run sweeps only the repositories listed before its newest sweep
+file arrived, and deletes covered sweep files without a pass.
+
 The bots' installation lists decide which repositories are covered. An empty
 or unreadable list for either bot makes the inventory incomplete. A
 repository missing from an incomplete inventory may belong to the missing
 bot, so its events are deferred, not rejected, and the full pass keeps all
 state rather than pruning entries for repositories it never looked at. The two jobs can overlap, so every watch run
 takes a non-blocking `flock` on `~/.config/prbot/watch.lock` and exits quietly
-when another run holds it. The lock covers every check on the queue
+when another run holds it, logging that at most once an hour. The lock covers every check on the queue
 directories and every move that follows, including the hourly pass moving
 deferred files back, so no run acts on a check another run has made stale.
 
