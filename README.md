@@ -13,6 +13,17 @@ Two GitHub Apps, and the tooling around them, so that PR feedback written by Cla
 
 Everything runs locally through one command, `prbot`. It signs in as the right App, gets a token that lasts one hour and works on one repository, and runs `gh` with it. It also routes reviews: Codex reviews what Claude wrote, and Claude reviews what Codex wrote, unless you say otherwise. [`DESIGN.md`](DESIGN.md) explains the reasoning behind each choice.
 
+The tool is for one operator, Kenny, who runs Claude Code and Codex against his own repositories. It is a single-user setup on a Mac, not a service others can sign up for. The code is MIT licensed.
+
+## Where it fits
+
+This repository covers one job in a wider agent platform: review and attribution on GitHub. Around it:
+
+- [`openclaw-ecc-orchestrator`](https://github.com/kennylhilljr/openclaw-ecc-orchestrator) is the agent runtime. Its GitHub event router feeds the `prbot watch --from-queue` job, and `prbot` writes `attention.required` events into it when a review finds P1 or P2 problems.
+- [`issue-worker-bots`](https://github.com/kennylhilljr/issue-worker-bots) works issues and opens PRs, which these reviewers then read.
+- [`skills-catalog`](https://github.com/kennylhilljr/skills-catalog) supplies the shared skills mounted as a submodule at `.agents/skills/shared`.
+- [`agent-control-plane-infra`](https://github.com/kennylhilljr/agent-control-plane-infra) holds the migration plan for the platform. It is one of the six repos that carry the backup review workflow.
+
 ## Project status
 
 Both Apps are registered and installed on all of `kennylhilljr`'s repositories, and both have posted through `prbot` on [openclaw-ecc-orchestrator](https://github.com/kennylhilljr/openclaw-ecc-orchestrator).
@@ -301,11 +312,29 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 | `skills/cross-review/` | The PR review skill shared by Claude Code and Codex. |
 | `AGENTS.md`, `CLAUDE.md` | Instructions for agents working on this repository. |
 | `.claude/settings.json`, `.claude/hooks/check_edit.py` | Project Claude Code hooks: block key files, run the tests after code edits, flag dashes in docs. |
+| `.claude/skills/` | Links to the shared catalog skills, checked by the `links` check. |
+| `.agents/skills/shared`, `.gitmodules` | The `skills-catalog` submodule that those links point into. |
+| `.github/workflows/` | `ci.yml` runs `scripts/check.sh` on Python 3.9 and 3.13; `backup-review.yml` is this repo's installed copy of the backup review. |
 | `tests/` | Unit tests, including fixtures shaped like real PRs. |
-| `scripts/check.sh` | Every check a PR must pass: tests, syntax, writing and secrets. |
+| `scripts/check.sh` | Every check a PR must pass: tests, Python and shell syntax, writing, secrets, plists and skill links. |
 | [`docs/ci.md`](docs/ci.md) | What `scripts/check.sh` checks, and the CI workflow that runs it on every PR. |
 | `docs/assets/` | The README header (SVG source and WebP). |
 | [`DESIGN.md`](DESIGN.md) | Why it works this way. |
+| [`LICENSE`](LICENSE) | MIT licence. |
+
+## Configuration
+
+Settings are names only here; never put values in the repository.
+
+`~/.config/prbot/config.json` holds the non-secret App settings (App id, slug, owner for each bot) and two optional keys: `codex_triggers_as_bot` (boolean) and `watch_skip_authors` (list of logins). Environment variables prbot reads:
+
+| Variable | Effect |
+| --- | --- |
+| `PRBOT_CONFIG_DIR` | Moves the config folder from `~/.config/prbot`. |
+| `PRBOT_KEY_STORE` | Set to `file` to use a key file instead of the macOS Keychain. |
+| `PRBOT_REVIEW_TIMEOUT` | Seconds one review may run. Default 900. |
+| `PRBOT_QUEUE_DIR` | Where the hourly pass moves deferred events back to. Default `~/.local/state/github-events/prbot`. |
+| `PRBOT_OPENCLAW_RUNTIME`, `PRBOT_OPENCLAW_EVENTS` | Where prbot finds the OpenClaw runtime and its event file, for `attention.required` events. |
 
 ## Security boundaries
 
@@ -348,10 +377,20 @@ While the guard is broken, the Claude Code hook refuses any Bash command contain
 
 ## Contributing
 
-Run `scripts/check.sh` before opening a PR. It runs the tests in an isolated temp folder, checks Python and shell syntax, and rejects em dashes and committed secrets; [`docs/ci.md`](docs/ci.md) lists every check and has the CI workflow that runs the same script on GitHub.
+Run `scripts/check.sh` before opening a PR. It runs seven checks in an isolated temp folder: `tests`, `python` and `shell` syntax, `writing` (no em or en dashes in Markdown or `prbot`), `secrets`, `plists` and `links` (the shared skill links). The `links` check needs the submodule, so clone with `--recurse-submodules`. [`docs/ci.md`](docs/ci.md) lists every check and has the CI workflow that runs the same script on GitHub.
 
 ```bash
 scripts/check.sh
 ```
 
+To run one check, name it:
+
+```bash
+scripts/check.sh --check writing
+```
+
 Run the tests before every change and add a regression test for every bug found; `tests/test_prbot.py` has examples built from real PR data. Keep `prbot` to the standard library. Agents commit and push with `prbot git <bot> -- commit` and `-- push`, so GitHub attributes the work to `claude-pr-gh[bot]` or `codex-pr-gh[bot]` rather than to you.
+
+## Licence
+
+MIT, copyright 2026 kennylhilljr. See [`LICENSE`](LICENSE).
