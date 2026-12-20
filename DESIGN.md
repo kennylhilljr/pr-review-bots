@@ -621,6 +621,14 @@ posting, the post step checks the review against a copy of prbot's
 `LEAK_PATTERNS` and fails the job without posting on a match, or when the check
 can't run. A test keeps the copy equal to prbot's list.
 
+The post step reads Claude's structured output as a plain string and parses
+it in that same script, which fails the job without posting when the output is
+missing, is not JSON, or has no `review` string. It doesn't use `fromJSON` in
+the step's `env`: GitHub evaluates a step's `env` before its `if`, so when the
+Claude step failed with no output, `fromJSON('')` broke the template and its
+error hid the Claude step's own. Now a failed Claude step skips the post step
+and the job shows the Claude step's error.
+
 Every action in it is pinned to a full commit SHA, not a tag. The review job
 holds pull-request and issue write permissions in six repos, so a moved or
 compromised tag would reach all of them at the next run. A test rejects any
