@@ -427,9 +427,11 @@ stand-in, so a flaky network does not quietly turn cross-review off.
 The PR author can put text in front of both reviewers, so prbot takes limits
 and stand-in claims only from places the author can't write:
 
-- Codex's limit message counts only in the last `ERROR:` line of its stderr,
-  which also shows files from the PR. Claude's comes from the top-level
-  `rate_limit_event` in its stream-json output, not from any text.
+- Codex's stderr also shows files from the PR, so its limit message counts only
+  when the run failed and the message is the last thing on stderr, apart from
+  Codex's own timestamped log lines. A planted message plus a request for an
+  empty answer would otherwise bench Codex for days. Claude's limit comes from
+  the top-level `rate_limit_event` in its stream-json output, not from any text.
 - `reviewed_by` accepts a stand-in line only directly above the footer at the
   end of a bot's own review, for the same commit. `review_body` quotes any line
   in the model's text that starts like one. Otherwise a planted line in a normal

@@ -81,7 +81,7 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 **Stand-in reviews**
 - `plan_reviews` is the only place that decides who runs a review while an agent is off. An agent is off only by `agents_off` in the config or a usage limit its own CLI reported with a reset time (`note_usage_limit`, held at most `LIMIT_HOLD_CAP`); any other failure keeps the retry delay and gets no stand-in.
 - A malformed or past `agents_off` value means "not off" and is printed. It never raises `ConfigError`, because the guard hook reads the same config.
-- Limits and stand-in claims are never read from text the PR author can steer: `codex_limit_reset` reads only the last `ERROR:` line of stderr, `claude_limit_reset` only top-level `rate_limit_event` events, and `reviewed_by` only the `STAND_IN` line at the end of a bot's own review of that commit. `review_body` quotes such a line in the model's text, so a stand-in review holds exactly one and any other review none.
+- Limits and stand-in claims are never read from text the PR author can steer: `codex_limit_reset` reads only the `ERROR:` line a failed run ended on, `claude_limit_reset` only top-level `rate_limit_event` events, and `reviewed_by` only the `STAND_IN` line at the end of a bot's own review of that commit. `review_body` quotes such a line in the model's text, so a stand-in review holds exactly one and any other review none.
 - A change to any of these adds a case to `tests/test_stand_in.py`.
 
 **Tests**

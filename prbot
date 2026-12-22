@@ -2189,6 +2189,8 @@ MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", 
 # "...try again at Dec 26th, 2026 6:02 PM." or, for a reset later the same day, "...try again at 6:02 PM."
 USAGE_LIMIT = re.compile(r"hit your usage limit\b.*?try again at\s+(?:([A-Z][a-z]{2})[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?,"
                          r"\s+(\d{4})\s+)?(\d{1,2}):(\d{2})\s*([AP]M)\b", re.I)
+# Codex's own log lines, which it can still write after its closing error: "2026-12-22T03:32:10.059647Z ERROR codex_..."
+CODEX_LOG_LINE = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+Z\s+(?:ERROR|WARN|INFO)\s+codex_\w+")
 
 
 def note_off_problem(message):
@@ -2267,12 +2269,13 @@ def record_usage_limit(agent, until, save=True):
             print(f"prbot: could not save {agent}'s usage limit ({e}); the next run finds it again", file=sys.stderr)
 
 
-def codex_limit_reset(stderr):
-    """Unix time from the usage-limit message in Codex's last ERROR line (local time, which is what the CLI
-    prints), or None. Only that line counts: the rest of stderr shows files and commands from the PR, whose
-    author could plant the message."""
-    errors = [line for line in (stderr or "").splitlines() if line.startswith("ERROR: ")]
-    m = USAGE_LIMIT.search(errors[-1]) if errors else None
+def codex_limit_reset(code, stderr):
+    """Unix time from the usage-limit message a failed Codex run ended on (local time, which is what the CLI
+    prints), or None. The message counts only as the last thing on stderr, apart from Codex's own log lines, and
+    only with a failing exit code: the rest of stderr shows files and commands from the PR, whose author could
+    plant the message and ask for an empty answer."""
+    lines = [line for line in (stderr or "").splitlines() if line.strip() and not CODEX_LOG_LINE.match(line)]
+    m = USAGE_LIMIT.search(lines[-1]) if code > 0 and lines and lines[-1].startswith("ERROR: ") else None
     if not m:
         return None
     month, day, year, hour, minute, half = m.groups()
@@ -2303,9 +2306,9 @@ def claude_limit_reset(stdout):
     return reset
 
 
-def note_usage_limit(reviewer, stdout, stderr):
+def note_usage_limit(reviewer, code, stdout, stderr):
     """After a failed review: when the CLI said its usage ran out, turn the agent off until the reset time."""
-    reset = claude_limit_reset(stdout) if reviewer == "claude" else codex_limit_reset(stderr)
+    reset = claude_limit_reset(stdout) if reviewer == "claude" else codex_limit_reset(code, stderr)
     if reset is not None:
         record_usage_limit(reviewer, reset)
 
@@ -2618,7 +2621,7 @@ def run_review(reviewer, pr, diff, cwd):
         finally:
             os.unlink(outfile)
     if code != 0 or not out.strip():
-        note_usage_limit(reviewer, stdout, err)
+        note_usage_limit(reviewer, code, stdout, err)
         detail = (err or stdout)[-500:]
         if leaked_secret(detail):  # the watcher's log is a file on disk; keep secrets out of it
             detail = f"[output withheld: it contains {leaked_secret(detail)}]"
@@ -2628,11 +2631,11 @@ def run_review(reviewer, pr, diff, cwd):
         # The raw stream holds tool output, so only the result text and the model check line are checked and posted.
         try:
             text, started, others = claude_stream_review(out)
+            if not text.strip():
+                die("claude review failed: its result was empty")
         except SystemExit:
-            note_usage_limit(reviewer, stdout, err)
+            note_usage_limit(reviewer, code, stdout, err)
             raise
-        if not text.strip():
-            die("claude review failed: its result was empty")
         note = model_fallback_note(started, others) if others else None
     leak = leaked_secret(text)
     if leak:
