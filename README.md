@@ -349,7 +349,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 
 Settings are names only here; never put values in the repository.
 
-`~/.config/prbot/config.json` holds the non-secret App settings (App id, slug, owner for each bot) and two optional keys: `codex_triggers_as_bot` (boolean) and `watch_skip_authors` (list of logins). Environment variables prbot reads:
+`~/.config/prbot/config.json` holds the non-secret App settings (App id, slug, owner for each bot) and three optional keys: `codex_triggers_as_bot` (boolean), `watch_skip_authors` (list of logins) and `agents_off` (agent to ISO 8601 time, see [When a reviewer is off or out of usage](#when-a-reviewer-is-off-or-out-of-usage)). Environment variables prbot reads:
 
 | Variable | Effect |
 | --- | --- |
