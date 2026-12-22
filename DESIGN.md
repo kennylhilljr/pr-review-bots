@@ -405,9 +405,53 @@ Who reviews, in order:
 3. The other agent.
 
 When the author is unclear and nothing names a reviewer, prbot posts nothing
-and exits with code 3, telling the agent to ask Kenny. It never guesses, and it
-never falls back to self-review when the other agent is unavailable (for
-example, a usage limit); that run fails and says why.
+and exits with code 3, telling the agent to ask Kenny. It never guesses.
+
+### Stand-in reviews
+
+prbot used to refuse a self-review when the other agent was unavailable. Codex
+then ran out of usage for days at a time, and every PR Claude wrote sat
+unreviewed. A second look by a fresh run of the same agent is weaker than a
+cross-review but better than none, so while the chosen reviewer is off the
+other agent stands in, and the review says so.
+
+An agent is off until a time that is either set by hand (`agents_off` in the
+config) or read from its CLI's usage-limit report and saved in
+`agent-limits.json`. Both end by themselves. A reported limit holds for at most
+7 days, so a misread date can't bench an agent for longer. A malformed
+`agents_off` means "not off" and is printed instead of raising `ConfigError`:
+the guard hook reads the same file, and a typo in a date must not make it
+refuse every command. Any other failure keeps the one-hour retry and gets no
+stand-in, so a flaky network does not quietly turn cross-review off.
+
+The PR author can put text in front of both reviewers, so prbot takes limits
+and stand-in claims only from places the author can't write:
+
+- Codex's stderr also shows files from the PR, so its limit message counts only
+  when the run failed and the message is the last thing on stderr, apart from
+  Codex's own timestamped log lines. A planted message plus a request for an
+  empty answer would otherwise bench Codex for days. Claude's limit comes from
+  the top-level `rate_limit_event` in its stream-json output, not from any text.
+- `reviewed_by` accepts a stand-in line only directly above the footer at the
+  end of a bot's own review, for the same commit. `review_body` quotes any line
+  in the model's text that starts like one. Otherwise a planted line in a normal
+  Claude review would tell the watcher that Codex's review was done.
+
+A stand-in review counts for both the agent that ran and the agent it covers,
+so nothing is reviewed twice when the agent comes back. When both agents owe a
+review and one is off, one run covers both, since two runs of the same agent on
+one commit add little. When Claude had already posted its own review of a commit
+and Codex's is still owed, Claude does run again as the stand-in: the line in
+the review is what tells the watcher and other tools that Codex's turn is
+covered. The stand-in runs under its own bot's token, sandbox, retry delay and
+per-pass limit. With both agents off the review waits.
+
+Codex's sandbox settings skip the user's Codex config, which would also drop
+its model, so prbot reads `model` from that file and passes it by name. The
+reasoning effort is set from the diff: high for `SENSITIVE_PATHS`, medium for
+the rest, to make the plan's usage last longer. Claude runs with
+`--disable-slash-commands`, because even with no settings files the CLI lists
+its bundled skills to a review that has no tool to run them.
 
 The reviewing agent runs read-only: Claude with only Read, Grep, Glob and
 Agent and no MCP servers, Codex with a read-only permission profile. Each may start
@@ -504,7 +548,10 @@ rules pick. Whether a commit was already reviewed comes from the
 "Reviewed commit" footer in the bots' own reviews, so a lost state file never
 causes duplicate reviews. The state file only remembers PRs it skipped as
 unclear (so they are logged once; their labels are still read on every run)
-and reviewers that failed (retried after an hour). A pass runs at most 3 reviews, so a backlog of open PRs cannot start a
+and reviewers that failed (retried after an hour). Usage limits belong to an
+agent, not to a PR, so they are kept apart in `agent-limits.json`; the per-PR
+`retry_not_before_*` times of an older version are moved there when the state is
+read. A pass runs at most 3 reviews, so a backlog of open PRs cannot start a
 burst of model runs. `--baseline` marks the commits open at install time as
 seen, for starting from now instead of reviewing old PRs.
 
@@ -653,7 +700,8 @@ prbot reads its config, watch state, event queue and OpenClaw event log from
 paths in Kenny's home folder. Tests must never touch those. `tests/__init__.py`
 sets `PRBOT_CONFIG_DIR`, `PRBOT_QUEUE_DIR` and `PRBOT_OPENCLAW_EVENTS` to a
 per-run temp folder before any test module imports prbot, and deletes that
-folder when the run ends. It overwrites values already in the environment. If
+folder when the run ends. `CODEX_HOME` points there too, since prbot reads the
+model from the Codex config. It overwrites values already in the environment. If
 the system temp folder sits under `~/.config`, `~/.local/state` or
 `~/.openclaw` (OpenClaw can set `TMPDIR` that way), it uses `/tmp` instead.
 

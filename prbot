@@ -14,7 +14,8 @@
                                      fetch and pull a contents-read one
   prbot review <pr> [-R owner/repo] [--reviewer claude|codex|both] [--dry-run|--route-only]
                                      review a PR with the other agent and post it as that agent's bot;
-                                     exits 3 and asks when it can't tell who wrote the PR
+                                     exits 3 and asks when it can't tell who wrote the PR; while the
+                                     chosen agent is off or out of usage, the other one stands in
   prbot watch [--dry-run] [--limit N] [--baseline] [--from-queue DIR]
                                      one pass: review new commits on open, non-draft PRs on every repo
                                      the bots are installed on; with --from-queue, only the PRs named
@@ -24,7 +25,7 @@
 
 Standard library plus the openssl and gh binaries. No token is printed or saved.
 """
-import base64, fcntl, html, http.server, json, math, os, re, secrets, shlex, shutil, signal, ssl, stat, subprocess, sys, tempfile, time
+import base64, datetime, fcntl, html, http.server, json, math, os, re, secrets, shlex, shutil, signal, ssl, stat, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -2179,6 +2180,184 @@ def choose_reviewers(author, labels, override=None):
         return [other], f"cross-review: {author} wrote this PR"
     return [], None
 
+# ---------- agents that are off, and the stand-in reviews that cover for them ----------
+
+LIMIT_HOLD_CAP = 7 * 86400   # seconds a reported usage limit may keep an agent off, however late its reset time is
+LIMITS_NOTED = {}            # agent -> unix time its usage limit lifts, as noted by this process
+_off_noted = set()           # problems already printed by this process, so a pass over many PRs says each one once
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+# "...try again at Dec 26th, 2026 6:02 PM." or, for a reset later the same day, "...try again at 6:02 PM."
+USAGE_LIMIT = re.compile(r"hit your usage limit\b.*?try again at\s+(?:([A-Z][a-z]{2})[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?,"
+                         r"\s+(\d{4})\s+)?(\d{1,2}):(\d{2})\s*([AP]M)\b", re.I)
+# Codex's own log lines, which it can still write after its closing error: "2026-12-22T03:32:10.059647Z ERROR codex_..."
+CODEX_LOG_LINE = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+Z\s+(?:ERROR|WARN|INFO)\s+codex_\w+")
+
+
+def note_off_problem(message):
+    if message not in _off_noted:
+        _off_noted.add(message)
+        print(f"prbot: {message}", file=sys.stderr)
+
+
+def configured_off(raw, now):
+    """{agent: unix time} from the config's "agents_off". Anything malformed or past means "not off" and is
+    printed, never an error: the guard hook reads the same config, and a typo here must not lock it up."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        note_off_problem("agents_off in the config is not a JSON object; no agent is turned off by it")
+        return {}
+    off = {}
+    for agent, value in raw.items():
+        if agent not in AGENTS:
+            note_off_problem(f"agents_off in the config names {agent!r}, which is not claude or codex; ignoring it")
+            continue
+        try:
+            # Python 3.9's fromisoformat does not know the Z suffix
+            when = datetime.datetime.fromisoformat(re.sub(r"[Zz]$", "+00:00", value))
+            until = when.timestamp() if when.tzinfo is not None else None
+        except (TypeError, ValueError, OverflowError):
+            until = None
+        if until is None:
+            note_off_problem(f"agents_off.{agent} in the config is not an ISO 8601 time with an offset, such as "
+                             f"2026-12-26T18:02:00-05:00; treating {agent} as on")
+        elif until <= now:
+            note_off_problem(f"agents_off.{agent} in the config is in the past; treating {agent} as on")
+        else:
+            off[agent] = until
+    return off
+
+
+def agent_limits_path():
+    return WATCH_STATE.with_name("agent-limits.json")
+
+
+def usage_limits(now):
+    """{agent: unix time} of the usage limits still running: the saved ones, then this process's own."""
+    limits = {}
+    try:
+        saved = json.loads(agent_limits_path().read_text())
+    except FileNotFoundError:
+        saved = {}
+    except (OSError, ValueError):
+        saved = None
+    if not isinstance(saved, dict):
+        note_off_problem(f"{agent_limits_path().name} can't be read; ignoring the usage limits saved in it")
+        saved = {}
+    for agent, until in saved.items():
+        if (agent not in AGENTS or isinstance(until, bool) or not isinstance(until, (int, float))
+                or not math.isfinite(until) or until > now + LIMIT_HOLD_CAP):
+            note_off_problem(f"{agent_limits_path().name}: ignoring the entry {agent!r}, which is not a usage limit "
+                             "prbot could have saved")
+        else:
+            limits[agent] = until
+    limits.update(LIMITS_NOTED)
+    return {a: t for a, t in limits.items() if t > now}
+
+
+def record_usage_limit(agent, until, save=True):
+    """Keep agent off until its usage limit lifts, in this process and (with save) in later ones."""
+    now = time.time()
+    until = min(until, now + LIMIT_HOLD_CAP)
+    if until <= now:
+        return
+    LIMITS_NOTED[agent] = until
+    if save:
+        try:
+            write_json_atomic(agent_limits_path(), usage_limits(now), indent=1)
+        except OSError as e:
+            print(f"prbot: could not save {agent}'s usage limit ({e}); the next run finds it again", file=sys.stderr)
+
+
+def codex_limit_reset(code, stderr):
+    """Unix time from the usage-limit message a failed Codex run ended on (local time, which is what the CLI
+    prints), or None. The message counts only as the last thing on stderr, apart from Codex's own log lines, and
+    only with a failing exit code: the rest of stderr shows files and commands from the PR, whose author could
+    plant the message and ask for an empty answer."""
+    lines = [line for line in (stderr or "").splitlines() if line.strip() and not CODEX_LOG_LINE.match(line)]
+    m = USAGE_LIMIT.search(lines[-1]) if code > 0 and lines and lines[-1].startswith("ERROR: ") else None
+    if not m:
+        return None
+    month, day, year, hour, minute, half = m.groups()
+    try:
+        date = (int(year), MONTHS.index(month.lower()) + 1, int(day)) if month else time.localtime()[:3]
+        if not 1 <= int(hour) <= 12:
+            return None
+        moment = datetime.datetime(*date, int(hour) % 12 + (12 if half.upper() == "PM" else 0), int(minute))
+        return moment.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
+def claude_limit_reset(stdout):
+    """Unix time from the last rate_limit_event of Claude's stream-json output when it says requests are refused,
+    else None. Claude Code writes those events itself; text from the PR only appears inside other events."""
+    reset = None
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        info = event.get("rate_limit_info") if isinstance(event, dict) and event.get("type") == "rate_limit_event" else None
+        if isinstance(info, dict):
+            at = info.get("resetsAt")
+            usable = isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+            reset = at if info.get("status") == "rejected" and usable else None
+    return reset
+
+
+def note_usage_limit(reviewer, code, stdout, stderr):
+    """After a failed review: when the CLI said its usage ran out, turn the agent off until the reset time."""
+    reset = claude_limit_reset(stdout) if reviewer == "claude" else codex_limit_reset(code, stderr)
+    if reset is not None:
+        record_usage_limit(reviewer, reset)
+
+
+def agents_off(configured):
+    """{agent: (unix time it is back, why)} for the agents that are off now. configured is the config's
+    "agents_off" value. With both reasons, the later time wins."""
+    now = time.time()
+    off = {a: (t, "agents_off in the prbot config") for a, t in configured_off(configured, now).items()}
+    for agent, until in usage_limits(now).items():
+        if agent not in off or until > off[agent][0]:
+            off[agent] = (until, "its usage limit")
+    return off
+
+
+def off_text(agent, off):
+    until, why = off[agent]
+    return f"{agent} is off until {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(until))} ({why})"
+
+
+def plan_reviews(owed, off):
+    """([(agent that runs, [agents whose review it gives])], [agents that wait]) for the reviews owed. An agent
+    that is off is covered by the other one, in a single run when that one owes a review too. With both off,
+    every review waits."""
+    runs, waiting = {}, []
+    for agent in owed:
+        other = AGENTS[1 - AGENTS.index(agent)]
+        runner = agent if agent not in off else other if other not in off else None
+        if runner is None:
+            waiting.append(agent)
+        else:
+            runs.setdefault(runner, []).append(agent)
+    return list(runs.items()), waiting
+
+
+STAND_IN_LINE = "Stand-in review:"
+# The line above the footer of a stand-in review. Matched only at the very end of the body, where prbot writes it:
+# the text further up comes from a model that read the PR, so it proves nothing.
+STAND_IN = re.compile(r"\n" + STAND_IN_LINE + r" (claude|codex) is off until [^\n]*\n\n"
+                      r"<sub>Reviewed commit `([0-9a-f]{7,40})` · posted by [^\n]*</sub>\s*\Z")
+
+
+def stand_in_note(reviewer, covers, off):
+    """The stand-in line for a run that gives the reviews in covers, or None when it only gives its own."""
+    missing = [a for a in covers if a != reviewer]
+    if not missing:
+        return None
+    return f"{STAND_IN_LINE} {off_text(missing[0], off)}, so {reviewer} reviewed this commit in its place."
+
 
 REVIEW_PROMPT = """You are reviewing GitHub pull request {url}: "{title}".
 The full diff is attached on stdin. The current directory may be a checkout of the repository; read files there for context if useful.
@@ -2384,12 +2563,51 @@ def model_fallback_note(started, others):
             f"subagents run on another model, so this may not be the requested model's review.")
 
 
+# Paths where a missed bug costs the most. A diff touching any of them gets Codex's high reasoning effort; every
+# other PR is reviewed at medium, which uses less of the plan. Matched against each path in the diff headers.
+SENSITIVE_PATHS = re.compile(
+    r"(^|/)(\.github/workflows/|\.env|secrets?/|credentials?|auth|oauth|crypto|security|permissions?|migrations?/|"
+    r"terraform/|infra/|deploy|Dockerfile|docker-compose|\.ssh/|id_rsa)|\.(pem|key|p12|tf|tfvars)$|^prbot$|"
+    r"(^|/)(requirements[^/]*\.txt|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|Cargo\.lock)$", re.I)
+
+
+def touches_sensitive_paths(diff):
+    """True when a file named in the unified diff's headers (quoted by git when it has special characters) is
+    in a sensitive place."""
+    headers = re.finditer(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', diff or "", re.M)
+    return any(SENSITIVE_PATHS.search(p) for m in headers for p in m.groups())
+
+
+def codex_user_model():
+    """The model named in the user's Codex config, or None when it can't be read (or Python is older than 3.11,
+    which has no TOML parser). Then Codex picks its own default."""
+    try:
+        import tomllib
+        path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+        model = tomllib.loads(path.read_text(encoding="utf-8")).get("model")
+    except (ImportError, OSError, ValueError):
+        return None
+    return model if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model) else None
+
+
+def codex_review_cmd(diff, cwd, outfile, prompt):
+    """The codex exec command for a review. CODEX_SANDBOX skips the user's whole Codex config, so the model is
+    passed by name; the reasoning effort comes from what the diff touches, not from the config."""
+    model = codex_user_model()
+    effort = "high" if touches_sensitive_paths(diff) else "medium"
+    return ["codex", "exec", *CODEX_SANDBOX, *(["-m", model] if model else []),
+            "-c", f'model_reasoning_effort="{effort}"', "--skip-git-repo-check", "--ephemeral", "-C", cwd,
+            "-o", outfile, prompt]
+
+
 def run_review(reviewer, pr, diff, cwd):
     """(review text, model check line or None)."""
     prompt = REVIEW_PROMPT.format(url=pr["url"], title=pr["title"])
     if reviewer == "claude":
         cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-               "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
+               "--strict-mcp-config", "--setting-sources", "",
+               "--disable-slash-commands",  # the review has no Skill tool, so listing the bundled skills is waste
+               "--permission-mode", "dontAsk", "--tools", CLAUDE_TOOLS,
                "--disallowedTools", "Bash Edit Write NotebookEdit WebFetch WebSearch " + CLAUDE_DENIED]
         code, out, err = run_reviewer_cli(reviewer, cmd, diff, cwd)
         stdout = out
@@ -2397,13 +2615,13 @@ def run_review(reviewer, pr, diff, cwd):
         fd, outfile = tempfile.mkstemp(prefix="prbot-codex-", suffix=".md")
         os.close(fd)
         try:
-            cmd = ["codex", "exec", *CODEX_SANDBOX, "--skip-git-repo-check", "--ephemeral", "-C", cwd,
-                   "-o", outfile, prompt + CODEX_SUBAGENT_NOTE]
+            cmd = codex_review_cmd(diff, cwd, outfile, prompt + CODEX_SUBAGENT_NOTE)
             code, stdout, err = run_reviewer_cli(reviewer, cmd, diff)
             out = Path(outfile).read_text()
         finally:
             os.unlink(outfile)
     if code != 0 or not out.strip():
+        note_usage_limit(reviewer, code, stdout, err)
         detail = (err or stdout)[-500:]
         if leaked_secret(detail):  # the watcher's log is a file on disk; keep secrets out of it
             detail = f"[output withheld: it contains {leaked_secret(detail)}]"
@@ -2411,9 +2629,13 @@ def run_review(reviewer, pr, diff, cwd):
     text, note = out, None
     if reviewer == "claude":
         # The raw stream holds tool output, so only the result text and the model check line are checked and posted.
-        text, started, others = claude_stream_review(out)
-        if not text.strip():
-            die("claude review failed: its result was empty")
+        try:
+            text, started, others = claude_stream_review(out)
+            if not text.strip():
+                die("claude review failed: its result was empty")
+        except SystemExit:
+            note_usage_limit(reviewer, code, stdout, err)
+            raise
         note = model_fallback_note(started, others) if others else None
     leak = leaked_secret(text)
     if leak:
@@ -2425,9 +2647,13 @@ def run_review(reviewer, pr, diff, cwd):
     return text.strip(), note
 
 
-def review_body(reviewer, reason, pr, text, model_note=None):
+def review_body(reviewer, reason, pr, text, model_note=None, stand_in=None):
     slug = load_config().get(reviewer, {}).get("slug", reviewer)
+    # Only prbot says a review is a stand-in: such a line in the model's text is quoted, so it no longer starts one.
+    text = "\n".join("> " + line if line.lstrip().lower().startswith(STAND_IN_LINE.lower()) else line
+                     for line in text.splitlines())
     note = f"{model_note}\n\n" if model_note else ""
+    note += f"{stand_in}\n\n" if stand_in else ""
     return (f"### {reviewer.capitalize()} review\n\n_{reason[0].upper() + reason[1:]}._\n\n{text}\n\n{note}"
             f"<sub>Reviewed commit `{pr['headRefOid'][:10]}` · posted by {slug}[bot]</sub>\n")
 
@@ -2456,9 +2682,15 @@ def gh_read(args):
     return r.stdout
 
 
-def cmd_review(target, repo=None, override=None, mode="post", only=None):
-    load_config()  # a broken config stops here, before any gh call
-    repo =repo or repo_from_args([target]) or repo_from_git()
+def cmd_review(target, repo=None, override=None, mode="post", only=None, off=None):
+    """Route, run and post the reviews of one PR. The watcher passes only (the agents whose review is still owed
+    on this commit) and off (the agents it found off), and picks a new stand-in itself when a run hits a usage
+    limit, because its own limits apply to that run too."""
+    configured = load_config().get("agents_off")  # a broken config stops here, before any gh call
+    by_hand = off is None
+    if by_hand:
+        off = agents_off(configured)
+    repo = repo or repo_from_args([target]) or repo_from_git()
     if not repo:
         die("cannot tell which repository this PR is in; pass -R owner/repo")
     number = re.sub(r".*/pull/(\d+).*", r"\1", target)
@@ -2473,7 +2705,18 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None):
         return 3
     if only:  # the watcher asks for just the reviewers still missing on this commit
         reviewers = [r for r in reviewers if r in only]
-    print(f"PR #{pr['number']}: author {author or 'unknown'} ({why}); reviewer {' + '.join(reviewers)} ({reason})")
+    runs, waiting = plan_reviews(reviewers, off)
+    print(f"PR #{pr['number']}: author {author or 'unknown'} ({why}); reviewer "
+          f"{' + '.join(r for r, _ in runs) or 'none for now'} ({reason})")
+    for reviewer, covers in runs:
+        line = stand_in_note(reviewer, covers, off)
+        if line:
+            print(line.replace("reviewed this commit", "reviews"))
+    if waiting:
+        wait = f"{' and '.join(off_text(a, off) for a in AGENTS)}, so the review has to wait"
+        if mode != "route":
+            die(wait)
+        print(wait)
     if mode == "route":
         return 0
     diff = gh_read(["pr", "diff", number, "-R", repo])
@@ -2487,17 +2730,33 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None):
         empty = tempfile.TemporaryDirectory(prefix="prbot-review-")
         cwd = empty.name
     try:
-        return _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo)
+        return _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo, off, failover=by_hand)
     finally:
         if empty:
             empty.cleanup()
 
 
-def _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo):
-    for reviewer in reviewers:
+def _post_reviews(reviewers, reason, pr, diff, cwd, mode, number, repo, off=None, failover=False):
+    """Run and post the reviews owed by reviewers. With failover, an agent whose usage runs out here is covered by
+    the other one at once, if that one is on."""
+    off = off or {}
+    runs, _ = plan_reviews(reviewers, off)
+    while runs:
+        reviewer, covers = runs.pop(0)
         login = bot_config(reviewer).get("slug") or f"{reviewer}-pr-gh"  # fails here if the bot is not registered
-        text, note = run_review(reviewer, pr, diff, cwd)
-        body = review_body(reviewer, reason, pr, text, note)
+        try:
+            text, note = run_review(reviewer, pr, diff, cwd)
+        except SystemExit:
+            now_off = agents_off(load_config().get("agents_off")) if failover else {}
+            if reviewer not in now_off:
+                raise
+            runs, waiting = plan_reviews(covers + [a for _, c in runs for a in c], now_off)
+            if waiting:
+                raise
+            off = now_off
+            print(f"prbot: {off_text(reviewer, off)}; {runs[0][0]} stands in", file=sys.stderr)
+            continue
+        body = review_body(reviewer, reason, pr, text, note, stand_in_note(reviewer, covers, off))
         if mode == "dry-run":
             print(body)
             continue
@@ -2580,7 +2839,7 @@ def load_watch_state(dry_run=False):
     try:
         state = json.loads(WATCH_STATE.read_text())
         if isinstance(state, dict):
-            return valid_state_entries(state)
+            return adopt_old_holds(valid_state_entries(state), dry_run)
     except ValueError:
         pass
     if dry_run:
@@ -2601,7 +2860,8 @@ STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
 
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
-    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>}."""
+    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>}. An older
+    version also wrote "retry_not_before_codex": <unix time>, which adopt_old_holds takes out."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
     if not isinstance(entry, dict):
@@ -2613,6 +2873,9 @@ def state_entry_problem(key, entry, now):
         elif k == "baseline":
             if v is not True:
                 return "baseline is not true"
+        elif k in (f"retry_not_before_{a}" for a in AGENTS):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return f"{k} is not a time"
         elif k in (f"failed_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
@@ -2635,6 +2898,16 @@ def valid_state_entries(state):
     return good
 
 
+def adopt_old_holds(state, dry_run=False):
+    """state without the per-PR usage-limit holds an older version kept, turned into one hold on the agent."""
+    now = time.time()
+    for agent in AGENTS:
+        holds = [entry.pop(f"retry_not_before_{agent}", 0) for entry in state.values()]
+        if max(holds, default=0) > now and agent not in usage_limits(now):
+            record_usage_limit(agent, max(holds), save=not dry_run)
+    return state
+
+
 def installed_repos(bot):
     """owner/name of every repository the bot's App is installed on."""
     cfg = bot_config(bot)
@@ -2654,7 +2927,8 @@ def installed_repos(bot):
 
 
 def reviewed_by(repo, number, sha, slugs):
-    """Bots ({'claude', ...}) that already posted a review of this exact commit, read from the review footers."""
+    """Agents ({'claude', ...}) whose review of this exact commit is already posted, read from the review footers.
+    A stand-in review counts for the agent it covers too, so that agent does not review the commit again later."""
     raw = gh_read(["api", f"repos/{repo}/pulls/{number}/reviews", "--paginate",
                    "--jq", '.[] | [.user.login, (.body // "")] | @json'])
     done = set()
@@ -2663,6 +2937,9 @@ def reviewed_by(repo, number, sha, slugs):
         m = REVIEWED.search(body)
         if login in slugs and m and sha.startswith(m.group(1)):
             done.add(slugs[login])
+        s = STAND_IN.search(body.replace("\r\n", "\n"))
+        if login in slugs and s and sha.startswith(s.group(2)):
+            done.update((slugs[login], s.group(1)))
     return done
 
 
@@ -2785,7 +3062,7 @@ def watch_setup(dry_run, limit, baseline):
         watch_log("bot inventory is incomplete: " + "; ".join(gaps))
     quiet = cfg.get("watch_skip_authors", DEFAULT_SKIP_AUTHORS)
     return {"dry_run": dry_run, "limit": limit, "baseline": baseline, "runs": 0,
-            "skip_authors": {a.lower() for a in quiet},
+            "skip_authors": {a.lower() for a in quiet}, "agents_off": cfg.get("agents_off"),
             "slugs": {cfg[b]["slug"] + "[bot]": b for b in bots},
             "installed": installed, "gaps": gaps, "lookup_failed": lookup_failed}
 
@@ -2797,9 +3074,9 @@ def watch_pr(repo, p, state, seen, ctx):
     """The watcher's decision for one PR. p has number, isDraft and headRefOid, plus state when it comes from
     `gh pr view`, and author and labels when the caller asked for them. With those, a PR opened by an account in
     ctx["skip_authors"], or one already skipped on this commit, is passed over without reading it again unless
-    a label asks for a review. Returns "done" when nothing is left to do on this commit, "limit" when a review only waits
-    because this run used up its limit, "later" when a review waits out the retry delay after a failure or needs
-    a reviewer bot that is not registered or not installed, and "failed" when the PR could not be read or a
+    a label asks for a review. A review owed by an agent that is off is run by the other one. Returns "done" when nothing is left to do on this commit, "limit" when a review only waits
+    because this run used up its limit, "later" when a review waits out the retry delay after a failure, needs
+    a reviewer bot that is not registered or not installed, or both agents are off, and "failed" when the PR could not be read or a
     review failed. With several reviewers the worst one wins."""
     if p["isDraft"] or p.get("state", "OPEN") != "OPEN":
         return "done"
@@ -2839,7 +3116,14 @@ def watch_pr(repo, p, state, seen, ctx):
         log(f"{key}: could not read the PR; will retry")
         return "failed"
     result, rank = "done", RESULT_RANK
-    for r in todo:
+    off = agents_off(ctx.get("agents_off"))
+    runs, waiting = plan_reviews(todo, off)
+    if waiting:
+        log(f"{key}: the review waits; {' and '.join(off_text(a, off) for a in AGENTS)}")
+        result = "later"
+    while runs:
+        r, covers = runs.pop(0)
+        stand_in = "".join(f" in place of {a}; {off_text(a, off)}" for a in covers if a != r)
         # an unavailable reviewer bot leaves the review owed, so a queue run defers the event instead of dropping it
         if r not in installed:
             log(f"{key}: needs a {r} review, but the {r} bot is not registered or its installations are unknown")
@@ -2858,12 +3142,21 @@ def watch_pr(repo, p, state, seen, ctx):
             continue
         ctx["runs"] += 1
         if ctx["dry_run"]:
-            log(f"{key}: would run a {r} review")
+            log(f"{key}: would run a {r} review{stand_in}")
             continue
-        log(f"{key}: running a {r} review")
+        log(f"{key}: running a {r} review{stand_in}")
         try:
-            cmd_review(str(n), repo, mode="post", only=[r])
+            cmd_review(str(n), repo, mode="post", only=covers, off=off)
         except SystemExit:
+            now_off = agents_off(ctx.get("agents_off"))
+            if r in now_off:  # its usage ran out in this run: plan what is still owed again, without it
+                off = now_off
+                runs, waiting = plan_reviews(covers + [a for _, c in runs for a in c], off)
+                log(f"{key}: no {r} review; {off_text(r, off)}")
+                if waiting:
+                    log(f"{key}: the review waits; {' and '.join(off_text(a, off) for a in AGENTS)}")
+                    result = max(result, "later", key=rank)
+                continue
             entry[f"failed_{r}"] = time.time()
             log(f"{key}: {r} review failed; retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
@@ -2931,6 +3224,7 @@ def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
     # before the lock and before anything moves: a bad config is reported on every run, even one that finds the
     # lock taken, and every queue file stays put. launchd relaunches at most once per ThrottleInterval (60s).
     _config_noted.clear()
+    _off_noted.clear()
     problem = queue_config_problem()
     if problem is not None:
         if queue is not None:

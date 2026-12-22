@@ -1,6 +1,6 @@
 ---
 name: cross-review
-description: Review a pull request in Kenny's (kennylhilljr) GitHub repos and post feedback as the right bot. Use when asked to review a PR, reply to review comments, post any comment on a PR or issue, or open a PR of your own. Codex reviews what Claude wrote and Claude reviews what Codex wrote; feedback is posted as claude-pr-gh[bot] or codex-pr-gh[bot], never under Kenny's account.
+description: Review a pull request in Kenny's (kennylhilljr) GitHub repos and post feedback as the right bot. Use when asked to review a PR, reply to review comments, post any comment on a PR or issue, or open a PR of your own. Codex reviews what Claude wrote and Claude reviews what Codex wrote, or stands in while the other is out of usage; feedback is posted as claude-pr-gh[bot] or codex-pr-gh[bot], never under Kenny's account.
 ---
 
 # Cross-review
@@ -17,7 +17,7 @@ Know which agent you are. If you are Claude, your bot is `claude`. If you are Co
    prbot review <number> -R <owner/repo> --route-only
    ```
 
-   It prints who wrote the PR and who reviews it: the other agent, unless a `review:claude` or `review:codex` label or the user says otherwise.
+   It prints who wrote the PR and who reviews it: the other agent, unless a `review:claude` or `review:codex` label or the user says otherwise. When that agent is off or out of usage, it prints a `Stand-in review:` line and the remaining agent reviews.
 
 2. If it exits with code 3, it could not tell who wrote the PR. Ask the user which agent should review it. Do not guess, and do not default to yourself.
 
@@ -29,7 +29,7 @@ Know which agent you are. If you are Claude, your bot is `claude`. If you are Co
 
    Add `--reviewer claude`, `--reviewer codex` or `--reviewer both` only when the user asked for a specific reviewer or answered step 2. Use `--dry-run` to show the user the review before posting it.
 
-4. Report the link prbot prints. If the reviewer fails, for example on a usage limit, say so. Do not substitute a self-review unless the user asks for one.
+4. Report the link prbot prints, and say when it was a stand-in review. prbot picks the stand-in itself; if the review fails or both agents are off, say so. Do not substitute a review of your own unless the user asks for one.
 
 Run from a checkout of the repository when one exists, so the reviewer can read files beyond the diff.
 

@@ -11,7 +11,7 @@
 
 Two GitHub Apps, and the tooling around them, so that PR feedback written by Claude or Codex is posted as `claude-pr-gh[bot]` or `codex-pr-gh[bot]` instead of under Kenny's own account. A reader of any PR can then tell at a glance which comments a person wrote and which ones an agent wrote.
 
-Everything runs locally through one command, `prbot`. It signs in as the right App, gets a token that lasts one hour and works on one repository, and runs `gh` with it. It also routes reviews: Codex reviews what Claude wrote, and Claude reviews what Codex wrote, unless you say otherwise. [`DESIGN.md`](DESIGN.md) explains the reasoning behind each choice.
+Everything runs locally through one command, `prbot`. It signs in as the right App, gets a token that lasts one hour and works on one repository, and runs `gh` with it. It also routes reviews: Codex reviews what Claude wrote, and Claude reviews what Codex wrote, unless you say otherwise. While one of them is off or out of usage, the other stands in for it. [`DESIGN.md`](DESIGN.md) explains the reasoning behind each choice.
 
 The tool is for one operator, Kenny, who runs Claude Code and Codex against his own repositories. It is a single-user setup on a Mac, not a service others can sign up for. The code is MIT licensed.
 
@@ -160,6 +160,8 @@ prbot review 18 -R kennylhilljr/openclaw-ecc-orchestrator --route-only
 
 prbot reads the Claude run's stream-json output. When any part of the review, subagents included, came from a model other than the one the run started on, the posted review carries a "Model check" line above the footer naming the models. Claude Code moves to an older model when its safety checks refuse a response (seen: `claude-opus-4-8`), so the review may not be the requested model's. prbot fails the review when the output is malformed, names no model that answered, or ends in an error result.
 
+Codex reviews use the `model` from your `~/.codex/config.toml` and nothing else from that file (reading it needs Python 3.11; without it Codex picks its default model). The reasoning effort is medium, or high when the diff touches a sensitive path such as a workflow, auth code, a migration, a lock file or `prbot` itself (`SENSITIVE_PATHS`).
+
 Each Claude review leaves `subagents/*.meta.json` files under `~/.claude/projects/`, even with `--no-session-persistence`. They hold the agent type and description, not review content.
 
 How the reviewer is chosen:
@@ -169,6 +171,27 @@ How the reviewer is chosen:
 3. Otherwise the other agent. The author comes from an `agent:claude` or `agent:codex` label, or else from commit authors and `Co-Authored-By` trailers.
 
 If the author is unclear and nothing names a reviewer, prbot posts nothing and exits with code 3.
+
+### When a reviewer is off or out of usage
+
+While the chosen reviewer is off, the other agent reviews in its place and posts as its own bot, even when that agent wrote the PR. This covers `prbot watch`, `prbot review`, `--reviewer` and the `review:*` labels. The review says so in one line above the footer:
+
+```text
+Stand-in review: codex is off until 2026-12-26 18:02 EST (its usage limit), so claude reviewed this commit in its place.
+```
+
+An agent is off in two cases:
+
+- You turned it off in `~/.config/prbot/config.json`, with an ISO 8601 time that has an offset. It is back on by itself after that time.
+
+  ```json
+  "agents_off": {"codex": "2026-12-26T18:02:00-05:00"}
+  ```
+
+  A value that is malformed or in the past means "not off"; prbot prints a line saying so and carries on.
+- Its CLI reported a usage limit during a review. prbot reads the reset time (Codex's "try again at Dec 26th, 2026 6:02 PM", in local time, or Claude Code's `rate_limit_event`), keeps the agent off until then, at most 7 days, and runs the stand-in right away. The times are saved in `~/.config/prbot/agent-limits.json`. If the usage comes back early, delete that file. A limit message without a time is treated like any other failure and retried an hour later.
+
+When both reviewers are asked for and one is off, the other gives one review that counts for both. When both are off, `prbot watch` waits and `prbot review` exits 2 and names both times. A review that fails for any other reason gets no stand-in. When the agent is back, it does not review commits a stand-in already covered; the next commit goes to it as usual.
 
 ### Review new commits automatically
 
@@ -186,7 +209,7 @@ How a pass behaves:
 - It runs at most 3 reviews per pass; the rest wait for the next pass.
 - A PR opened by `openclaw-ops-assist[bot]` or `dependabot[bot]` is skipped without a log line: ops reviews and merges its own PRs with a cross-model check, and lands Dependabot PRs after the same checks. An `agent:claude`, `agent:codex`, `review:claude` or `review:codex` label on such a PR still gets it reviewed. To change the list, set `"watch_skip_authors": ["openclaw-ops-assist[bot]"]` (logins as GitHub shows them) in `~/.config/prbot/config.json`; `[]` skips nobody.
 - A PR it can't attribute is skipped and logged once, with the command to review it by hand. The skip is remembered for that head commit, so later passes read only the PR list: the PR is read again when a new commit arrives or an `agent:claude`, `agent:codex`, `review:claude` or `review:codex` label appears, and adding `agent:claude` or `agent:codex` then starts the review without a new commit.
-- A review that fails, for example on a usage limit, is retried an hour later.
+- A review that fails is retried an hour later. When it failed on a usage limit, the other agent stands in within the same pass, if the limit of reviews per pass allows it; see [When a reviewer is off or out of usage](#when-a-reviewer-is-off-or-out-of-usage).
 - A review that runs longer than 900 seconds is stopped, along with every process it started, and counts as failed, so one stuck reviewer cannot hold up the PRs behind it. Set `PRBOT_REVIEW_TIMEOUT` (whole seconds) to change the limit. `prbot watch` and `prbot review` check it when they start and exit 2 with a message naming the variable if it is not a positive whole number; other commands ignore it.
 - Only one watch run works at a time. A run that finds the lock (`~/.config/prbot/watch.lock`) taken exits 0 without looking at the queue. It logs that at most once an hour (the time of the last line is kept in `watch.lock-noted`), so the queue job's retries while a long review runs don't fill the log. A queue run holds the lock from checking the queue directory to its last move, and the hourly pass holds it until it has moved the deferred files back, so the queue job launched by those files waits for its next relaunch.
 
@@ -199,14 +222,14 @@ How a queue run treats the files:
 - A PR's files are deleted once nothing is left to do on its head commit: it was reviewed, already had a review of that commit, is closed, merged or a draft, or can't be attributed.
 - launchd restarts the queue job for as long as anything is in the queue directory, so the only files a run leaves there belong to PRs held back by its per-run limit. Two side directories sit next to it, outside it: for `DIR` they are `DIR-deferred` and `DIR-rejected` (for example `~/.local/state/github-events/prbot-deferred/`).
 - A PR held back only by the limit keeps its files in the queue untouched. Every queue run reviews at least one PR (even with `--limit 0`), so launchd's relaunch after `ThrottleInterval` drains a burst of events about a minute apart.
-- When a review fails, times out, waits out the one-hour retry delay, or needs a reviewer bot that is not registered or not installed on the repo, the PR's files move to `DIR-deferred` and are then rewritten there with their `attempts` field raised by 1. An `attempts` value that is not a whole number of 0 or more is logged and counted from 0. The move comes first, so a failed rewrite leaves the event in `DIR-deferred` unchanged, never in two places. After 24 attempts a file goes to `DIR-rejected` instead. A failure makes the run exit 2, and the other PRs in the same run still go ahead.
+- When a review fails, times out, waits out the one-hour retry delay, needs a reviewer bot that is not registered or not installed on the repo, or finds both agents off, the PR's files move to `DIR-deferred` and are then rewritten there with their `attempts` field raised by 1. An `attempts` value that is not a whole number of 0 or more is logged and counted from 0. The move comes first, so a failed rewrite leaves the event in `DIR-deferred` unchanged, never in two places. After 24 attempts a file goes to `DIR-rejected` instead. A failure makes the run exit 2, and the other PRs in the same run still go ahead.
 - The hourly `prbot watch` moves every file in the deferred directory back into the queue after its pass, so the queue job checks those PRs again. It finds the queue through `PRBOT_QUEUE_DIR`, default `~/.local/state/github-events/prbot`.
 - Files that are not JSON, are not `pull_request` events, lack a valid `repo` and `number`, or name a repository the bots are not installed on are logged and moved to `DIR-rejected`, and so is every other entry: dotfiles such as `.DS_Store`, names not ending in `.json`, subdirectories (moved whole, contents intact) and symlinks (the link itself moves; its target is never followed or touched). Left in place, any of these would make launchd relaunch the job every minute. Nothing cleans `DIR-rejected`; empty it by hand now and then.
 - A file that is not valid JSON is left alone for its first 30 seconds, in case it is still being written, and rejected only if it is still unparsable after that. launchd's 60-second `ThrottleInterval` means the next run finds it settled. A modification time up to 5 minutes in the future counts as just written (clock skew); further ahead counts as settled, so such a file is rejected rather than held for as long as its timestamp says.
 - A missing or empty directory exits 0 without output.
 - `--dry-run` moves and deletes nothing and saves no state; `--limit` and `--baseline` work as in a full pass.
 
-Log: `~/Library/Logs/prbot-watch.log`. State: `~/.config/prbot/watch-state.json`, always written through a temp file and a rename; a damaged state file is moved to `watch-state.json.corrupt-<UTC time>`, logged, and replaced by an empty state. Single entries with the wrong shape (not an object, unknown fields, a failure time that is not a number or is more than a day in the future) are dropped with one log line each. A full pass normally keeps state only for PRs still open, but it keeps the old entries of any repository whose PRs it could not list, and prunes nothing at all when a bot's installations could not be read. To see what a pass would do without posting, run `prbot watch --dry-run`. To start from now and skip the commits already open, run `prbot watch --baseline` once before installing the job. To remove a job installed by `install-watch.sh`, run `install-watch.sh --uninstall`.
+Log: `~/Library/Logs/prbot-watch.log`. State: `~/.config/prbot/agent-limits.json` (usage limits still running) and `~/.config/prbot/watch-state.json`, always written through a temp file and a rename; a damaged state file is moved to `watch-state.json.corrupt-<UTC time>`, logged, and replaced by an empty state. Single entries with the wrong shape (not an object, unknown fields, a failure time that is not a number or is more than a day in the future) are dropped with one log line each. The `retry_not_before_*` times an older version kept for each PR are moved to `agent-limits.json`. A full pass normally keeps state only for PRs still open, but it keeps the old entries of any repository whose PRs it could not list, and prunes nothing at all when a bot's installations could not be read. To see what a pass would do without posting, run `prbot watch --dry-run`. To start from now and skip the commits already open, run `prbot watch --baseline` once before installing the job. To remove a job installed by `install-watch.sh`, run `install-watch.sh --uninstall`.
 
 ### Backup review when the Mac is offline
 
@@ -216,7 +239,7 @@ Log: `~/Library/Logs/prbot-watch.log`. State: `~/.config/prbot/watch-state.json`
 - It reviews up to 3 of them, one at a time, with the Claude Code GitHub Action. It uses the same prompt prbot uses, less the line about subagents, with only Read, Grep and Glob, and it may read only the PR's checkout and the diff. The posting step refuses to post a review that contains a private key, a GitHub token, an API key or a path to a dotfile or private folder in a home folder, and fails the job instead. When the Claude step fails, the posting step is skipped and the job shows the Claude step's error. When the Claude step succeeds but its output is missing, is not JSON, or has no review text, the posting step fails the job without posting and says which.
 - It posts each review as `claude[bot]` through the Claude GitHub App, not as `claude-pr-gh[bot]`. That keeps the App's private key in the Keychain, off GitHub.
 
-This is a fallback: Claude also reviews PRs Claude wrote here, which prbot never does.
+This is a fallback: Claude also reviews PRs Claude wrote here, which prbot does only as a stand-in for Codex.
 
 To install it, run this from your own shell, not an agent's:
 
@@ -292,7 +315,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 | `prbot whoami <bot>` | Shows the App and where it is installed. | 0, or 2 |
 | `prbot gh <bot> [-R owner/repo] -- <gh args>` | Runs `gh` with a one-repo App token. | `gh`'s own code, or 2 |
 | `prbot git <bot> [-R owner/repo] -- <git args>` | Runs `git` as the bot; push gets a one-repo contents-write token, fetch and pull a contents-read one; with a token git uses only https and runs no hooks, filters or other configured programs. | `git`'s own code, or 2 |
-| `prbot review <pr> [-R owner/repo] [--reviewer claude\|codex\|both] [--dry-run\|--route-only]` | Routes, runs and posts a cross-review. | 0, 2 on error, 3 when the author is unclear |
+| `prbot review <pr> [-R owner/repo] [--reviewer claude\|codex\|both] [--dry-run\|--route-only]` | Routes, runs and posts a cross-review, or a stand-in review while the chosen agent is off. | 0, 2 on error or when both agents are off, 3 when the author is unclear |
 | `prbot watch [--dry-run] [--limit N] [--baseline] [--from-queue DIR]` | One pass of automatic reviews over open PRs, or over the PRs named in the event files in `DIR`. | 0, or 2 (with `--from-queue`, also when a PR failed) |
 | `prbot classify -- <gh args>` | Used by the hook and shim. Prints write or read on stdout. | 0 if the call posts PR feedback, 1 if it does not (other writes included), 4 when it can't decide (for example an unreadable config) or the call is off the shim's gh safe list (an alias, an extension, `gh alias set`, `gh extension exec`) |
 
@@ -315,7 +338,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 | `.claude/skills/` | Links to the shared catalog skills, checked by the `links` check. |
 | `.agents/skills/shared`, `.gitmodules` | The `skills-catalog` submodule that those links point into. |
 | `.github/workflows/` | `ci.yml` runs `scripts/check.sh` on Python 3.9 and 3.13; `backup-review.yml` is this repo's installed copy of the backup review. |
-| `tests/` | Unit tests, including fixtures shaped like real PRs. |
+| `tests/` | Unit tests, including fixtures shaped like real PRs. `test_stand_in.py` covers stand-in reviews. |
 | `scripts/check.sh` | Every check a PR must pass: tests, Python and shell syntax, writing, secrets, plists and skill links. |
 | [`docs/ci.md`](docs/ci.md) | What `scripts/check.sh` checks, and the CI workflow that runs it on every PR. |
 | `docs/assets/` | The README header (SVG source and WebP). |
@@ -326,7 +349,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 
 Settings are names only here; never put values in the repository.
 
-`~/.config/prbot/config.json` holds the non-secret App settings (App id, slug, owner for each bot) and two optional keys: `codex_triggers_as_bot` (boolean) and `watch_skip_authors` (list of logins). Environment variables prbot reads:
+`~/.config/prbot/config.json` holds the non-secret App settings (App id, slug, owner for each bot) and three optional keys: `codex_triggers_as_bot` (boolean), `watch_skip_authors` (list of logins) and `agents_off` (agent to ISO 8601 time, see [When a reviewer is off or out of usage](#when-a-reviewer-is-off-or-out-of-usage)). Environment variables prbot reads:
 
 | Variable | Effect |
 | --- | --- |
@@ -357,7 +380,7 @@ The App is not installed on that repository. Open the link from `prbot install-u
 
 ### `codex review failed (exit 1)` with a usage-limit message
 
-Your Codex account is out of quota. prbot does not fall back to a Claude self-review, because that would break the cross-review rule. Wait for the limit to reset, or rerun with `--reviewer claude` if a self-review is acceptable for that PR.
+Your Codex account is out of quota. When the message names a reset time, prbot turns Codex off until then and Claude stands in; see [When a reviewer is off or out of usage](#when-a-reviewer-is-off-or-out-of-usage). If Claude is off too, or the message has no reset time, wait and rerun. To plan ahead, set `agents_off` in the config.
 
 ### `gh` reads fail with 401, 403 or 404 inside an agent session
 

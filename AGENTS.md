@@ -13,7 +13,7 @@ This repository holds `prbot`, the CLI behind Kenny's two GitHub review bots (`c
 - `integrations/launchd/`: `install-watch.sh` installs the job that runs `prbot watch` every 5 minutes; the two plists and `README.md` there are the event queue job and hourly backstop that replace it.
 - `skills/cross-review/`: the skill Claude Code and Codex use to review PRs and post through the bots. It is linked into `~/.claude/skills` and `~/.codex/skills`.
 - `.claude/settings.json` and `.claude/hooks/check_edit.py`: project Claude Code hooks. They refuse writes to `*.pem`, `*.key` and `.env*` files, run the unit tests after an edit to `prbot`, `integrations/` or `tests/`, and flag em and en dashes after an edit to a `*.md` file or `skills/`. Tested in `tests/test_claude_hooks.py`.
-- `tests/test_prbot.py`: unit tests. Fixtures copy the shape of real PRs from `openclaw-ecc-orchestrator`.
+- `tests/test_prbot.py`: unit tests. Fixtures copy the shape of real PRs from `openclaw-ecc-orchestrator`. `tests/test_stand_in.py` runs the watch, review and posting code for agents that are off.
 - `scripts/check.sh`: the before-PR check; `tests/test_check.py` tests it and `tests/test_ci_docs.py` tests `docs/ci.md`.
 - `docs/ci.md`: what the check script does and the CI workflow in `.github/workflows/ci.yml`.
 - `docs/assets/`: the README header.
@@ -78,5 +78,11 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 - In `cmd_watch_queue`, a PR event is deleted when its PR is done, left in the queue when it is over the run's limit, and deferred when the repository lookup or the review failed or has to wait, or when its repo is missing from an incomplete bot inventory. It is rejected only when it is malformed or not an event file, names a repo missing from a complete bot inventory, or its deferral count reaches `MAX_ATTEMPTS`.
 - Once it has the lock, `cmd_watch` holds `watch_lock` for the rest of the run: across `cmd_watch_queue` for a queue run, and across the full pass and `requeue_deferred` otherwise.
 
+**Stand-in reviews**
+- `plan_reviews` is the only place that decides who runs a review while an agent is off. An agent is off only by `agents_off` in the config or a usage limit its own CLI reported with a reset time (`note_usage_limit`, held at most `LIMIT_HOLD_CAP`); any other failure keeps the retry delay and gets no stand-in.
+- A malformed or past `agents_off` value means "not off" and is printed. It never raises `ConfigError`, because the guard hook reads the same config.
+- Limits and stand-in claims are never read from text the PR author can steer: `codex_limit_reset` reads only the `ERROR:` line a failed run ended on, `claude_limit_reset` only top-level `rate_limit_event` events, and `reviewed_by` only the `STAND_IN` line at the end of a bot's own review of that commit. `review_body` quotes such a line in the model's text, so a stand-in review holds exactly one and any other review none.
+- A change to any of these adds a case to `tests/test_stand_in.py`.
+
 **Tests**
-- Tests never post to GitHub, call the network, use Keychain, or read or write the real config, state or OpenClaw folders, except that one `OpenClaw` test imports the real OpenClaw runtime writer when it is installed. `tests/__init__.py` points `PRBOT_CONFIG_DIR`, `PRBOT_QUEUE_DIR` and `PRBOT_OPENCLAW_EVENTS` at a temp folder for the whole run; tests that need their own paths patch them and put fake `gh`, `claude` or `codex` on `PATH`.
+- Tests never post to GitHub, call the network, use Keychain, or read or write the real config, state or OpenClaw folders, except that one `OpenClaw` test imports the real OpenClaw runtime writer when it is installed. `tests/__init__.py` points `PRBOT_CONFIG_DIR`, `PRBOT_QUEUE_DIR` and `PRBOT_OPENCLAW_EVENTS` at a temp folder for the whole run, and `CODEX_HOME` too; tests that need their own paths patch them and put fake `gh`, `claude` or `codex` on `PATH`.
