@@ -1803,7 +1803,7 @@ class OpenClaw(unittest.TestCase):
                  mock.patch.object(prbot, "choose_reviewers", lambda *a: ([reviewer], "test")), \
                  mock.patch.object(prbot, "bot_config", lambda b: {"slug": f"{b}-review-app"}), \
                  mock.patch.object(prbot, "run_review", lambda *a: ("P1 a bug", None)), \
-                 mock.patch.object(prbot, "review_body", lambda r, why, pr, text, note=None: text), \
+                 mock.patch.object(prbot, "review_body", lambda r, why, pr, text, *a: text), \
                  mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
                  mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
                  mock.patch.object(prbot, "repo_from_git", lambda: None), \
@@ -1932,7 +1932,7 @@ class Watch(unittest.TestCase):
         self.runs, self.reviews_fail = [], False  # not self.fail, which would hide TestCase.fail
         self.viewed = []  # PR numbers read with `gh pr view --json labels,commits`
 
-        def fake_review(n, repo, mode, only):
+        def fake_review(n, repo, mode, only, off=None):
             self.runs.append((int(n), only[0]))
             if self.reviews_fail:
                 raise SystemExit(2)
@@ -2185,7 +2185,7 @@ class WatchQueue(unittest.TestCase):
         self.queue.mkdir()
         self.fail_on, self.seq, self.listed = set(), 0, []
 
-        def fake_review(n, repo, mode, only):
+        def fake_review(n, repo, mode, only, off=None):
             self.runs.append((int(n), only[0]))
             if int(n) in self.fail_on:
                 raise SystemExit(2)
@@ -2451,7 +2451,7 @@ class WatchQueue(unittest.TestCase):
         """A config error raised by a review prints the config line once on stderr, however many PRs hit it."""
         line = f"{prbot.CONFIG}: not valid JSON; fix or remove it"
 
-        def broken(n, repo, mode, only):
+        def broken(n, repo, mode, only, off=None):
             self.runs.append((int(n), only[0]))
             raise prbot.ConfigError(line)
         prbot.cmd_review = broken
@@ -3134,7 +3134,7 @@ class ReviewTimeout(unittest.TestCase):
         w = Watch("run_pass")
         w.setUp()
         try:
-            def review(n, repo, mode, only):
+            def review(n, repo, mode, only, off=None):
                 w.runs.append((int(n), only[0]))
                 if int(n) == 2:
                     prbot.run_review("claude", self.pr, "diff", self.tmp.name)
@@ -3314,7 +3314,8 @@ class ReviewLeak(unittest.TestCase):
         # the subagents share the run's sandbox flags: nothing passed per agent loosens them
         configs = [args[i + 1] for i, a in enumerate(args) if a == "-c"]
         self.assertEqual([c.split("=", 1)[0] for c in configs],
-                         ["sandbox_mode", "default_permissions", "permissions.prbot_review.filesystem"])
+                         ["sandbox_mode", "default_permissions", "permissions.prbot_review.filesystem",
+                          "model_reasoning_effort"])
         for loose in ("--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--approve-for-me", "-p",
                       "--profile"):
             self.assertNotIn(loose, args)
