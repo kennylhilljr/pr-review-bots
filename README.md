@@ -197,7 +197,7 @@ When both reviewers are asked for and one is off, the other gives one review tha
 
 `prbot watch` makes one pass over every open, non-draft PR on every repository the bots are installed on. Each new commit gets a review from the other agent, once.
 
-`prbot watch --from-queue DIR` does the same for only the PRs named in GitHub event files in `DIR`. OpenClaw's GitHub event router writes one JSON file per PR event into `~/.local/state/github-events/prbot/`, and a launchd job with `QueueDirectories` starts a queue run as soon as one lands. A second launchd job runs the full pass every hour to catch anything the events missed. [`integrations/launchd/README.md`](integrations/launchd/README.md) has the two plists with install and rollback steps. The older `install-watch.sh` still installs a single job that runs the full pass every 5 minutes:
+`prbot watch --from-queue DIR` does the same for only the PRs named in GitHub event files in `DIR`. OpenClaw's GitHub event router writes one JSON file per PR event into `~/.local/state/github-events/prbot/`, and a launchd job with `QueueDirectories` starts a queue run as soon as one lands. A second launchd job runs the full pass every hour to catch anything the events missed. [`integrations/launchd/README.md`](integrations/launchd/README.md) has the two plists with install and rollback steps. The older `install-watch.sh` still installs a single job that runs the full pass every hour:
 
 ```bash
 ~/Documents/GitHub/pr-review-bots/integrations/launchd/install-watch.sh
@@ -331,7 +331,7 @@ Feedback writes go through `prbot gh codex`. Other `gh` calls reach the real `gh
 | `integrations/claude-code/` | The PreToolUse guard hook. |
 | `integrations/codex/` | The `gh` shim and the `codex-as-bot` launcher. |
 | `integrations/github-actions/` | The backup review workflow and its installer. |
-| `integrations/launchd/` | Plists for the event queue job and the hourly backstop, plus the older 5-minute installer. |
+| `integrations/launchd/` | Plists for the event queue job and the hourly backstop, plus the older hourly installer. |
 | `skills/cross-review/` | The PR review skill shared by Claude Code and Codex. |
 | `AGENTS.md`, `CLAUDE.md` | Instructions for agents working on this repository. |
 | `.claude/settings.json`, `.claude/hooks/check_edit.py` | Project Claude Code hooks: block key files, run the tests after code edits, flag dashes in docs. |
