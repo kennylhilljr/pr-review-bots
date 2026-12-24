@@ -566,9 +566,10 @@ read. An `agent:claude`,
 is also not read again on the same commit unless the list shows such a label,
 because only a label or a new commit can change the answer.
 
-Polling every 5 minutes means up to 5 minutes of delay and 288 full scans a
-day. The replacement is event-driven: OpenClaw's GitHub event router drops one
-JSON file per PR event into `~/.local/state/github-events/prbot/`, and a
+Polling every 5 minutes meant up to 5 minutes of delay and 288 full scans a
+day, which is why the event queue replaced it. The older `install-watch.sh`
+installer now polls hourly too. The queue is event-driven: OpenClaw's GitHub
+event router drops one JSON file per PR event into `~/.local/state/github-events/prbot/`, and a
 launchd job with `QueueDirectories` runs `prbot watch --from-queue` on that
 directory. A queue run makes the same per-PR decision as a full pass, through
 the same function, for only the PRs named in the files. The full pass stays as

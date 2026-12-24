@@ -70,7 +70,7 @@ So the right agent reviews it, and so GitHub credits the work to you:
 
 - Add the label `agent:claude` or `agent:codex` to the PR.
 
-New commits on open, non-draft PRs are picked up by `prbot watch` every 5 minutes, so you do not need to request a review for them. Run `prbot review` yourself only when the user wants one now.
+New commits on open, non-draft PRs are picked up by `prbot watch`: GitHub events start a review, with an hourly pass as backstop, so you do not need to request a review for them. Run `prbot review` yourself only when the user wants one now.
 
 ## Rules
 

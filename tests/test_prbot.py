@@ -1,5 +1,5 @@
 """Tests for prbot, the Claude Code guard hook and the Codex gh shim. Run: python3 -B -m unittest discover -s tests -t . -v"""
-import base64, importlib.util, io, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import base64, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -5022,6 +5022,16 @@ class ClassifyCli(unittest.TestCase):
         self.assertIn(str(self.config), r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"calls": []})
+
+
+class InstallWatch(unittest.TestCase):
+    """The script is read as text, never run: it calls launchctl and writes to the home folder."""
+
+    def test_job_runs_hourly(self):
+        script = (ROOT / "integrations/launchd/install-watch.sh").read_text()
+        self.assertEqual(script.count("<key>StartInterval</key>"), 1)
+        self.assertEqual(re.findall(r"<key>StartInterval</key><integer>(\d+)</integer>", script), ["3600"])
+        self.assertNotIn("every 5 minutes", script)
 
 
 if __name__ == "__main__":

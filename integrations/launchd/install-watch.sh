@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install (or remove, with --uninstall) a launchd agent that runs `prbot watch` every 5 minutes.
+# Install (or remove, with --uninstall) a launchd agent that runs `prbot watch` every hour.
 # launchd starts jobs with a bare PATH, so this records where gh, claude, codex, python3 and openssl
 # live right now. Rerun it after moving any of them.
 set -euo pipefail
@@ -38,7 +38,7 @@ cat > "$plist" <<PLIST
   <key>ProgramArguments</key>
   <array><string>$python</string><string>$repo/prbot</string><string>watch</string></array>
   <key>WorkingDirectory</key><string>$repo</string>
-  <key>StartInterval</key><integer>300</integer>
+  <key>StartInterval</key><integer>3600</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>$log</string>
   <key>StandardErrorPath</key><string>$log</string>
@@ -52,4 +52,4 @@ cat > "$plist" <<PLIST
 PLIST
 plutil -lint "$plist" >/dev/null
 launchctl bootstrap "$domain" "$plist"
-echo "Installed $label: runs every 5 minutes. Log: $log"
+echo "Installed $label: runs every hour. Log: $log"

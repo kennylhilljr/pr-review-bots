@@ -21,7 +21,7 @@ The hourly pass finds the queue directory through `PRBOT_QUEUE_DIR`, which defau
 
 Besides one file per PR event, the router may write a sweep, a uniquely named `sweep-<UTC time>-<hex>.json`, when it can't tell which PR an event was about. A queue run handles sweeps after the PR events by making the full pass over the named repository, or over all of them when `repo` is null, and deletes only the sweep files it listed at the start.
 
-The two plists in this directory hold absolute paths for this Mac, because launchd does not expand `~`. `install-watch.sh` is the older installer: it generates the single 5-minute job for whatever machine it runs on, and it is also the rollback below.
+The two plists in this directory hold absolute paths for this Mac, because launchd does not expand `~`. `install-watch.sh` is the older installer: it generates a single hourly job for whatever machine it runs on, and it is also the rollback below.
 
 ## Install
 
@@ -48,7 +48,7 @@ A review that runs longer than 900 seconds is stopped and counted as failed. To 
 
 ## Roll back
 
-Remove the queue job and put back the 5-minute job:
+Remove the queue job and put back the single hourly job from `install-watch.sh`. Without the queue job, GitHub events no longer start a review, so new commits can wait up to an hour:
 
 ```bash
 launchctl bootout gui/$(id -u)/com.kennylhilljr.prbot-watch-queue
