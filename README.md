@@ -172,6 +172,10 @@ How the reviewer is chosen:
 
 If the author is unclear and nothing names a reviewer, prbot posts nothing and exits with code 3.
 
+The reviewer also gets the requirement: the title and body of the issues the PR closes, and is asked to report each unmet acceptance criterion as a P1 finding. prbot reads the PR's closing references, keeps those in the PR's own repository, and reads at most the first three of them, with your own `gh` login. Titles are cut at 200 characters and bodies at 6000, with a note saying so, and control characters other than newline and tab are removed. `--route-only` reads none of this.
+
+A missing requirement never stops a review. When no issue from the repository is linked, the prompt says so. When the references can't be read (an older `gh` without `closingIssuesReferences`, for example), or one issue can't be read, the prompt says what is missing, prbot prints one line to stderr, and the review runs with what it has.
+
 ### When a reviewer is off or out of usage
 
 While the chosen reviewer is off, the other agent reviews in its place and posts as its own bot, even when that agent wrote the PR. This covers `prbot watch`, `prbot review`, `--reviewer` and the `review:*` labels. The review says so in one line above the footer:
