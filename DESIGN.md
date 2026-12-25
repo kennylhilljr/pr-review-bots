@@ -565,7 +565,18 @@ rules pick. Whether a commit was already reviewed comes from the
 "Reviewed commit" footer in the bots' own reviews, so a lost state file never
 causes duplicate reviews. The state file only remembers PRs it skipped as
 unclear (so they are logged once; their labels are still read on every run)
-and reviewers that failed (retried after an hour). Usage limits belong to an
+and reviewers that failed (retried after an hour). It also counts each agent's
+failed reviews in a row on a PR, and the third one sends one alert, so a review
+that keeps failing does not retry hourly without anyone knowing. The count
+follows the PR rather than the commit: a PR that gets a new push between retries
+would otherwise start from zero every time and never reach three. When the
+watcher first sees a new head, it moves the counts out of the PR's older
+entries, so an old entry a queue run keeps cannot bring back a count that was
+reset. A draft with a count keeps an entry through a full pass. Reviews run by
+hand are not counted, and neither is a failed read of the PR or its diff, because
+no reviewer had started. Such a read also gives its place in the run's
+review limit back. Otherwise one PR whose diff can never be read would take the
+only place on every relaunch, and a sweep would stay in the queue forever. Usage limits belong to an
 agent, not to a PR, so they are kept apart in `agent-limits.json`; the per-PR
 `retry_not_before_*` times of an older version are moved there when the state is
 read. A pass runs at most 3 reviews, so a backlog of open PRs cannot start a

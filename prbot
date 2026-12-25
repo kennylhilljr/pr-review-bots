@@ -2781,10 +2781,22 @@ def gh_read(args):
     return r.stdout
 
 
+@contextlib.contextmanager
+def reading_pr():
+    """Mark an exception raised while reading the PR, so the watcher does not blame the reviewer for it. The
+    exception itself is unchanged, so a review run by hand ends as it always did."""
+    try:
+        yield
+    except (SystemExit, Exception) as e:
+        e.pr_unread = True
+        raise
+
+
 def cmd_review(target, repo=None, override=None, mode="post", only=None, off=None):
     """Route, run and post the reviews of one PR. The watcher passes only (the agents whose review is still owed
     on this commit) and off (the agents it found off), and picks a new stand-in itself when a run hits a usage
-    limit, because its own limits apply to that run too."""
+    limit, because its own limits apply to that run too. Returns 3 when nothing was posted because no reviewer
+    could be picked, or because none of only is asked for any more."""
     configured = load_config().get("agents_off")  # a broken config stops here, before any gh call
     by_hand = off is None
     if by_hand:
@@ -2793,10 +2805,15 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None, off=Non
     if not repo:
         die("cannot tell which repository this PR is in; pass -R owner/repo")
     number = re.sub(r".*/pull/(\d+).*", r"\1", target)
-    pr = json.loads(gh_read(["pr", "view", number, "-R", repo, "--json",
-                             "number,title,url,headRefOid,labels,commits"]))
-    author, why = detect_author(pr)
-    reviewers, reason = choose_reviewers(author, [l["name"] for l in pr["labels"]], override)
+    with reading_pr():
+        pr = json.loads(gh_read(["pr", "view", number, "-R", repo, "--json",
+                                 "number,title,url,headRefOid,labels,commits"]))
+        for field, kind in (("number", int), ("title", str), ("url", str), ("headRefOid", str), ("labels", list),
+                            ("commits", list)):
+            if not isinstance(pr.get(field), kind):
+                raise ValueError(f"gh pr view gave no usable {field}")
+        author, why = detect_author(pr)
+        reviewers, reason = choose_reviewers(author, [l["name"] for l in pr["labels"]], override)
     if not reviewers:
         print(f"prbot: can't tell who wrote PR #{pr['number']}: {why}.\n"
               f"Ask the user which agent should review it, then rerun with --reviewer claude|codex|both, "
@@ -2804,6 +2821,9 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None, off=Non
         return 3
     if only:  # the watcher asks for just the reviewers still missing on this commit
         reviewers = [r for r in reviewers if r in only]
+        if not reviewers:  # the labels or commits changed since the watcher read them
+            print(f"PR #{pr['number']}: no {' or '.join(only)} review is asked for any more; nothing posted")
+            return 3
     runs, waiting = plan_reviews(reviewers, off)
     print(f"PR #{pr['number']}: author {author or 'unknown'} ({why}); reviewer "
           f"{' + '.join(r for r, _ in runs) or 'none for now'} ({reason})")
@@ -2818,7 +2838,8 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None, off=Non
         print(wait)
     if mode == "route":
         return 0
-    diff = gh_read(["pr", "diff", number, "-R", repo])
+    with reading_pr():
+        diff = gh_read(["pr", "diff", number, "-R", repo])
     pr["linked_issues"] = linked_issues(repo, number, pr["url"])   # once, so every reviewer gets the same text
     # The reviewer may read only this folder: the checkout's top level, or an empty folder when prbot runs elsewhere.
     # Never the shared temp folder, which holds other programs' files.
@@ -3003,6 +3024,7 @@ def count_findings(review_text):
 WATCH_STATE = CONFIG_DIR / "watch-state.json"
 WATCH_LIMIT = 3          # model runs per pass, so a backlog can't start a burst of reviews
 RETRY_AFTER = 3600       # seconds before retrying a reviewer that failed (usage limit, outage)
+ALERT_AFTER_FAILURES = 3   # failed reviews in a row, per PR and agent, that send one alert
 REVIEWED = re.compile(r"Reviewed commit `([0-9a-f]{7,40})`")
 
 
@@ -3035,7 +3057,8 @@ STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
 
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
-    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>}. An older
+    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>,
+    "failures_claude": <failed reviews in a row>}. An older
     version also wrote "retry_not_before_codex": <unix time>, which adopt_old_holds takes out."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
@@ -3051,6 +3074,9 @@ def state_entry_problem(key, entry, now):
         elif k in (f"retry_not_before_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
+        elif k in (f"failures_{a}" for a in AGENTS):
+            if type(v) is not int or v < 1:
+                return f"{k} is not a whole number of 1 or more"
         elif k in (f"failed_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
@@ -3245,6 +3271,18 @@ def watch_setup(dry_run, limit, baseline):
 RESULT_RANK = ("done", "limit", "later", "failed").index   # for max(): the worst result of several wins
 
 
+def take_failure_counts(state, key):
+    """The failure counts held by the other commits' entries of key's PR, removed from them. The counts follow
+    the PR, so only the entry of its latest head may hold them: a queue run keeps the older entries."""
+    prefix, counts = key.split("@", 1)[0] + "@", {}
+    for other, entry in state.items():
+        if other != key and other.startswith(prefix):
+            for field in (f"failures_{a}" for a in AGENTS):
+                if field in entry:
+                    counts[field] = max(entry.pop(field), counts.get(field, 0))
+    return counts
+
+
 def watch_pr(repo, p, state, seen, ctx):
     """The watcher's decision for one PR. p has number, isDraft and headRefOid, plus state when it comes from
     `gh pr view`, and author and labels when the caller asked for them. With those, a PR opened by an account in
@@ -3253,12 +3291,23 @@ def watch_pr(repo, p, state, seen, ctx):
     because this run used up its limit, "later" when a review waits out the retry delay after a failure, needs
     a reviewer bot that is not registered or not installed, or both agents are off, and "failed" when the PR could not be read or a
     review failed. With several reviewers the worst one wins."""
-    if p["isDraft"] or p.get("state", "OPEN") != "OPEN":
+    if p.get("state", "OPEN") != "OPEN":
         return "done"
     log, installed = watch_log, ctx["installed"]
-    n, sha = p["number"], p["headRefOid"]
+    n, sha, draft = p["number"], p["headRefOid"], p["isDraft"]
     key = f"{repo}#{n}@{sha[:10]}"
+    if not STATE_KEY.match(key):
+        raise ValueError("the PR has no usable number or head commit")
+    # only once everything needed from p is known to be there: an error after this would lose the counts
+    moved = take_failure_counts(state, key)
+    if draft:
+        # a full pass prunes what it did not see, so a draft with a count keeps an entry
+        entry = {**state.get(key, {}), **moved}
+        if any(f"failures_{a}" in entry for a in AGENTS):
+            seen[key] = entry
+        return "done"
     entry = seen[key] = state.get(key, {})
+    entry.update(moved)
     if ctx["baseline"]:
         entry["baseline"] = True
         log(f"{key}: marked as seen; it will not be reviewed unless new commits arrive")
@@ -3322,9 +3371,17 @@ def watch_pr(repo, p, state, seen, ctx):
             continue
         log(f"{key}: running a {r} review{stand_in}")
         try:
-            cmd_review(str(n), repo, mode="post", only=covers, off=off)
+            if cmd_review(str(n), repo, mode="post", only=covers, off=off) == 3:
+                ctx["runs"] -= 1  # no reviewer started and nothing was posted
+            else:
+                entry.pop(f"failures_{r}", None)
         except (SystemExit, Exception) as e:
             note_config_problem(e)
+            if getattr(e, "pr_unread", False):  # no reviewer started, so this is not its failure
+                ctx["runs"] -= 1  # else a PR that never reads would hold a queue sweep at the limit forever
+                log(f"{key}: could not read the PR for the {r} review ({type(e).__name__}); will retry")
+                result = "failed"
+                continue
             now_off = agents_off(ctx.get("agents_off"))
             if r in now_off:  # its usage ran out in this run: plan what is still owed again, without it
                 off = now_off
@@ -3335,6 +3392,12 @@ def watch_pr(repo, p, state, seen, ctx):
                     result = max(result, "later", key=rank)
                 continue
             entry[f"failed_{r}"] = time.time()
+            failures = entry[f"failures_{r}"] = entry.get(f"failures_{r}", 0) + 1
+            if failures == ALERT_AFTER_FAILURES:
+                login = next(slug for slug, a in ctx["slugs"].items() if a == r)[:-len("[bot]")]
+                openclaw_attention(f"[{login}] review failed {failures} times in a row: {repo}#{n}",
+                                   {"url": f"https://github.com/{repo}/pull/{n}", "agent": r,
+                                    "failures": failures, "commit": sha[:10]})
             log(f"{key}: {r} review failed ({type(e).__name__}); retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
     return result
