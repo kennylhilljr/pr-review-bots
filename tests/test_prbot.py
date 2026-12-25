@@ -2175,6 +2175,278 @@ class Watch(unittest.TestCase):
             self.assertIsNone(prbot.author_login(bad))
 
 
+class DoneMarker(unittest.TestCase):
+    """Issue 76: a PR with every required review is marked done and not read again. Borrows the Watch fixture,
+    with real labels in the listing, every gh_read call recorded, and reviews posted in prbot's own format."""
+    tearDown = Watch.tearDown
+    KEY = "o/r#2@" + "b" * 10
+    BOTH = ["review:claude", "review:codex"]
+
+    def setUp(self):
+        Watch.setUp(self)
+        self.sha, self.labels, self.listing_labels = "b" * 40, [], True
+        self.calls, self.reviews, self.posts = [], {}, True
+        self.readback_fails, self.hidden, self.failing, self.during_review = False, False, False, None
+        limits = mock.patch.dict(prbot.LIMITS_NOTED, clear=True)
+        limits.start()
+        self.addCleanup(limits.stop)
+        prbot.gh_read = self.fake_gh
+        self.config = {"claude": {"slug": "claude-pr-gh"}, "codex": {"slug": "codex-pr-gh"}}
+        prbot.load_config = lambda: self.config
+
+        def fake_review(n, repo, mode, only, off=None):
+            reviewer = prbot.plan_reviews(only, off or {})[0][0][0]
+            self.runs.append((int(n), reviewer))
+            if self.failing:
+                raise SystemExit(2)
+            if self.during_review:
+                self.during_review()
+            if self.posts:
+                self.post(reviewer, prbot.stand_in_note(reviewer, only, off or {}))
+        prbot.cmd_review = fake_review
+
+    def post(self, agent, stand_in=None):
+        body = prbot.review_body(agent, "cross-review", {"headRefOid": self.sha}, "Nothing to report.",
+                                 stand_in=stand_in)
+        self.reviews.setdefault(2, []).append([f"{agent}-pr-gh[bot]", body])
+
+    def fake_gh(self, args):
+        self.calls.append(args)
+        labels = [{"name": name} for name in self.labels]
+        if args[:2] == ["pr", "list"]:
+            extra = {"labels": labels} if self.listing_labels else {}
+            return json.dumps([{"number": 2, "isDraft": False, "headRefOid": self.sha, **extra}])
+        if args[:2] == ["pr", "view"]:
+            view = dict(PR15, labels=labels)   # codex wrote it
+            if "state" in args[-1]:
+                return json.dumps({"number": 2, "state": "OPEN", "isDraft": False, "headRefOid": self.sha,
+                                   "labels": labels})
+            return json.dumps(view)
+        if args[0] == "api":
+            if self.runs and self.readback_fails:
+                prbot.die("gh api failed: HTTP 502")
+            shown = [] if self.hidden else self.reviews.get(2, [])
+            return "\n".join(json.dumps(r) for r in shown)
+        raise AssertionError(args)
+
+    def watch(self, **kw):
+        self.calls = []
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.code = prbot.cmd_watch(**{"limit": 5, **kw})
+        return out.getvalue() + err.getvalue()
+
+    def reads(self):
+        """The reads of the PR itself in the last pass: everything but the listing."""
+        return [c for c in self.calls if c[:2] != ["pr", "list"]]
+
+    def state(self):
+        return json.loads(prbot.WATCH_STATE.read_text())
+
+    def marker(self):
+        return self.state().get("o/r#2@" + self.sha[:10], {}).get("done")
+
+    def test_reviewed_pr_is_marked_and_not_read_again(self):
+        self.post("claude")
+        self.watch()
+        self.assertEqual(self.marker(), {"head": "b" * 40, "labels": []})
+        self.watch()
+        self.assertEqual(self.reads(), [])
+        self.assertEqual(self.marker(), {"head": "b" * 40, "labels": []})
+        self.assertEqual(self.runs, [])
+        self.assertIn("o/r", prbot.load_sweep_times())
+
+    def test_posting_the_last_review_marks_it_in_the_same_pass(self):
+        self.watch()
+        self.assertEqual(self.runs, [(2, "claude")])
+        self.assertEqual([c[0] for c in self.reads()], ["pr", "api", "api"])
+        self.assertEqual(self.marker(), {"head": "b" * 40, "labels": []})
+        self.watch()
+        self.assertEqual(self.reads(), [])
+
+    def test_a_read_back_that_fails_or_shows_nothing_saves_no_marker(self):
+        for name in ("readback_fails", "hidden"):
+            with self.subTest(name):
+                self.runs, self.reviews = [], {}
+                prbot.WATCH_STATE.unlink(missing_ok=True)
+                setattr(self, name, True)
+                self.watch()
+                self.assertEqual((self.code, self.runs), (0, [(2, "claude")]))
+                self.assertEqual(self.state()[self.KEY], {})
+                setattr(self, name, False)
+                self.watch()
+                self.assertEqual(self.runs, [(2, "claude")])
+                self.assertTrue(self.marker())
+
+    def test_a_head_that_moves_during_the_review_is_not_marked(self):
+        def push():
+            self.sha = "f" * 40
+        self.during_review = push
+        self.watch()
+        self.assertEqual(self.state()[self.KEY], {})
+
+    def test_labels_that_change_during_the_review_are_read_on_the_next_pass(self):
+        self.during_review = lambda: self.labels.append("review:codex")
+        self.watch()
+        self.during_review = None
+        self.watch()
+        self.assertEqual(self.runs, [(2, "claude"), (2, "codex")])
+
+    def test_a_new_head_clears_the_marker(self):
+        self.watch()
+        self.sha = "f" * 40
+        self.watch()
+        self.assertEqual(self.runs, [(2, "claude"), (2, "claude")])
+        self.assertEqual(self.marker()["head"], "f" * 40)
+
+    def test_a_different_full_head_under_the_same_key_is_read(self):
+        self.watch()
+        self.sha = "b" * 10 + "f" * 30
+        self.hidden = True
+        self.posts = False
+        self.watch()
+        self.assertTrue(self.reads())
+        self.assertIsNone(self.marker())
+
+    def test_a_queue_run_clears_the_marker_of_the_older_head(self):
+        self.watch()
+        queue = Path(self.tmp.name, "queue")
+        queue.mkdir()
+        (queue / "e.json").write_text(json.dumps({"repo": "o/r", "kind": "pull_request", "number": 2}))
+        self.sha = "f" * 40
+        self.watch(queue=str(queue))
+        self.assertNotIn("done", self.state()[self.KEY])
+
+    def test_an_added_or_removed_routing_label_clears_the_marker(self):
+        for label in ("agent:claude", "agent:codex", "review:claude", "review:codex"):
+            with self.subTest(label):
+                prbot.WATCH_STATE.unlink(missing_ok=True)
+                self.labels, self.reviews = [], {}
+                self.post("claude")
+                self.post("codex")
+                self.watch()
+                for labels in ([label], []):
+                    self.labels = labels
+                    self.watch()
+                    self.assertTrue(self.reads())
+                    self.assertEqual(self.marker()["labels"], labels)
+                    self.watch()
+                    self.assertEqual(self.reads(), [])
+
+    def test_adding_review_codex_gets_a_codex_review(self):
+        self.watch()
+        self.labels = ["review:codex"]
+        self.watch()
+        self.assertEqual(self.runs, [(2, "claude"), (2, "codex")])
+        self.assertEqual(self.marker()["labels"], ["review:codex"])
+
+    def test_other_labels_order_and_case_keep_the_marker(self):
+        self.labels = self.BOTH[:]
+        self.post("claude")
+        self.post("codex")
+        self.watch()
+        self.labels = ["size/S", "Review:Codex", "REVIEW:CLAUDE"]
+        self.watch()
+        self.assertEqual(self.reads(), [])
+        self.assertEqual(self.marker()["labels"], self.BOTH)
+
+    def test_one_of_two_required_reviews_saves_no_marker(self):
+        self.labels = self.BOTH[:]
+        self.post("claude")
+        self.posts = False
+        self.watch()
+        self.assertEqual(self.runs, [(2, "codex")])
+        self.assertIsNone(self.marker())
+
+    def test_unfinished_reviews_save_no_marker(self):
+        self.failing = True
+        self.watch()
+        self.assertIsNone(self.marker())   # failed
+        self.failing = False
+        self.watch()
+        self.assertIsNone(self.marker())   # retry delay
+        self.assertEqual(len(self.runs), 1)
+        prbot.WATCH_STATE.unlink()
+        self.watch(limit=0)
+        self.assertIsNone(self.marker())   # over the limit
+        with mock.patch.object(prbot, "agents_off", lambda configured: {a: (4e10, "off") for a in prbot.AGENTS}):
+            self.watch()
+        self.assertIsNone(self.marker())   # both off
+        self.assertEqual(len(self.runs), 1)
+
+    def test_a_listing_without_labels_always_reads(self):
+        self.listing_labels = False
+        self.post("claude")
+        self.watch()
+        self.watch()
+        self.assertEqual([c[0] for c in self.reads()], ["pr", "api"])
+
+    def test_a_queue_event_for_a_finished_pr_makes_one_read(self):
+        self.post("claude")
+        self.watch()
+        queue = Path(self.tmp.name, "queue")
+        queue.mkdir()
+        (queue / "e.json").write_text(json.dumps({"repo": "o/r", "kind": "pull_request", "number": 2}))
+        self.watch(queue=str(queue))
+        self.assertEqual([c[:2] for c in self.calls], [["pr", "view"]])
+        self.assertIn("state", self.calls[0][-1])
+        self.assertEqual(list(queue.iterdir()), [])
+
+    def test_dry_run_saves_nothing(self):
+        self.post("claude")
+        self.watch(dry_run=True)
+        self.assertFalse(prbot.WATCH_STATE.exists())
+
+    def test_an_old_state_file_loads_whole(self):
+        old = {self.KEY: {"failed_claude": time.time() - 60, "failures_claude": 2},
+               "o/r#3@" + "c" * 10: {"baseline": True}, "o/r#4@" + "d" * 10: {"skipped": "x"}}
+        prbot.WATCH_STATE.write_text(json.dumps(old))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(prbot.load_watch_state(), old)
+        self.assertNotIn("dropping", out.getvalue())
+
+    def test_a_malformed_marker_drops_the_entry_and_github_is_checked(self):
+        self.post("claude")
+        head = "b" * 40
+        for bad in (True, {}, {"head": head}, {"head": "b" * 10, "labels": []}, {"head": head, "labels": "x"},
+                    {"head": head, "labels": ["size/S"]}, {"head": head, "labels": [{}]},
+                    {"head": head, "labels": list(reversed(self.BOTH))},
+                    {"head": head, "labels": [], "more": 1}):
+            with self.subTest(bad=bad):
+                prbot.WATCH_STATE.write_text(json.dumps({self.KEY: {"done": bad}}))
+                log = self.watch()
+                self.assertIn(f"watch state: dropping entry {self.KEY!r}", log)
+                self.assertTrue(self.reads())
+                self.assertEqual(self.runs, [])
+                self.assertEqual(self.marker(), {"head": head, "labels": []})
+
+    def test_a_stand_in_review_completes_the_commit(self):
+        self.labels = ["agent:claude"]   # codex should review
+        off = {"codex": (4e10, "its usage limit")}
+        with mock.patch.object(prbot, "agents_off", lambda configured: off):
+            self.watch()
+        self.assertIn(prbot.STAND_IN_LINE, self.reviews[2][0][1])
+        self.assertTrue(self.marker())
+        self.watch()   # codex is back
+        self.assertEqual((self.reads(), self.runs), ([], [(2, "claude")]))
+        self.sha = "f" * 40
+        self.watch()
+        self.assertEqual(self.runs, [(2, "claude"), (2, "codex")])
+
+    def test_the_stand_in_agents_own_review_does_not_cover_the_other(self):
+        self.labels = self.BOTH[:]
+        self.post("claude")
+        self.posts = False
+        off = {"codex": (4e10, "its usage limit")}
+        with mock.patch.object(prbot, "agents_off", lambda configured: off):
+            self.watch(limit=0)
+        self.assertIsNone(self.marker())
+        self.posts = True
+        self.watch()
+        self.assertEqual(self.runs, [(2, "codex")])
+        self.assertTrue(self.marker())
+
+
 class WatchExitCode(unittest.TestCase):
     """Issue 74: a full pass tries every PR and then exits 2 if a review or a listing failed. Borrows the Watch
     fixture without inheriting from it, so its tests don't run a second time."""
