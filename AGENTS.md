@@ -77,7 +77,7 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 - A failed read of the references or of an issue never stops the review or raises out of `cmd_review`: the prompt says what is missing and stderr gets one line in prbot's own words, never gh's error or any issue text. A change to any of these adds a case to `LinkedIssues` in `tests/test_prbot.py`.
 
 **Lost alerts**
-- Only `openclaw_attention` writes `lost-alerts.jsonl`, through `record_lost_alert`, once for each call whose delivery failed; callers record nothing. The file never holds a secret: every string and key passes `leaked_secret` uncut before it is written. It is mode 600, appended with one write and never through a symlink. A change to it adds a case to `LostAlerts` in `tests/test_prbot.py`.
+- Only `openclaw_attention` writes `lost-alerts.jsonl`, through `record_lost_alert`, once for each call whose delivery failed; callers record nothing. The file never holds a secret: every string and key passes `leaked_secret` uncut before it is written. What `openclaw_attention` prints about a failure is fixed text, never the runtime's error or any of the alert. The file is mode 600, appended with one write and never through a symlink. A change to it adds a case to `LostAlerts` in `tests/test_prbot.py`.
 
 **Watch and the event queue**
 - Config, watch state, sweep times and rewritten event files are written with `write_json_atomic`.

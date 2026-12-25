@@ -3599,6 +3599,41 @@ class LostAlerts(unittest.TestCase):
                     else:
                         self.path.unlink(missing_ok=True)
 
+    def test_a_runtime_error_is_not_repeated_when_the_record_is_kept(self):
+        def broken(type, run, unit, data):
+            raise RuntimeError(json.dumps(data))
+
+        token = "gh" + "p_" + "aB3x" * 9
+        self.runtime(broken)
+        ok, err = self.alert("SECRET-REASON", {"a": token})
+        self.assertFalse(ok)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertNotIn(token, err)
+        self.assertNotIn("SECRET", err)
+
+    def test_a_class_name_never_reaches_the_file(self):
+        token = "gh" + "p_" + "aB3x" * 9
+        self.alert("x", {"a": [type(token, (), {})()]})
+        self.assertEqual(len(self.records()), 1)
+        self.assertNotIn(token[:8], self.path.read_text())
+
+    def test_a_broken_stderr_does_not_raise(self):
+        def broken(*a):
+            raise RuntimeError("broken")
+
+        full = OSError(28, "No space left on device")
+        for name in ("record not written", "record written"):
+            with self.subTest(name):
+                self.runtime(broken)
+                stderr = mock.Mock(write=mock.Mock(side_effect=full))
+                disk = mock.patch.object(prbot.os, "write", side_effect=full)
+                with disk if name == "record not written" else contextlib.nullcontext(), \
+                     mock.patch("sys.stderr", stderr):
+                    ok = prbot.openclaw_attention("x", {})
+                self.assertFalse(ok)
+                stderr.write.assert_called()
+
     def test_a_lost_review_alert_leaves_one_record(self):
         pr = {"number": 20, "title": "T", "url": "https://github.com/o/r/pull/20", "headRefOid": "a" * 40,
               "labels": [], "commits": []}

@@ -2940,7 +2940,7 @@ def _scrubbed(value, budget):
                 break
             out.append(_scrubbed(item, budget))
         return out
-    return f"[not recorded: a {type(value).__name__}]"   # its text could hold anything
+    return "[not recorded: JSON cannot encode it]"   # fixed text: its repr or class name could hold anything
 
 
 def record_lost_alert(reason, detail):
@@ -2972,7 +2972,7 @@ def openclaw_attention(reason, detail):
     """Append an attention.required event to OpenClaw's event log through the runtime's own writer, which locks,
     orders, redacts and truncates. The reason starts with a source tag (source_tagged). Never raises and never
     blocks GitHub work: returns False if it couldn't, after keeping the alert with record_lost_alert."""
-    error = None
+    raised = False
     try:
         if OPENCLAW_EVENTS.parent.is_dir() and OPENCLAW_RUNTIME.is_dir():
             if str(OPENCLAW_RUNTIME) not in sys.path:
@@ -2982,13 +2982,15 @@ def openclaw_attention(reason, detail):
                 "attention.required", OPENCLAW_RUN, None,
                 {"reason": source_tagged(reason), "state": "needs-kenny", "detail": detail})
             return True
-    except Exception as e:  # OpenClaw being absent or broken must not stop a review or an issue pass
-        error = e
+    except Exception:  # OpenClaw being absent or broken must not stop a review or an issue pass
+        raised = True
+    # fixed text: the runtime's error could repeat the alert, and stderr goes to the watch log
+    problem = "its runtime failed; the alert is in lost-alerts.jsonl" if raised else None
     if not record_lost_alert(reason, detail):
-        # fixed text: the runtime's error could repeat the alert
-        print("prbot: could not tell OpenClaw, and could not record the alert in lost-alerts.jsonl", file=sys.stderr)
-    elif error is not None:
-        print(f"prbot: could not tell OpenClaw: {error}", file=sys.stderr)
+        problem = "the alert is lost, because lost-alerts.jsonl could not be written"
+    if problem:
+        with contextlib.suppress(Exception):   # stderr can be on the same full disk
+            print(f"prbot: could not tell OpenClaw: {problem}", file=sys.stderr)
     return False
 
 
