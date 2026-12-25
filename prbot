@@ -2808,6 +2808,10 @@ def cmd_review(target, repo=None, override=None, mode="post", only=None, off=Non
     with reading_pr():
         pr = json.loads(gh_read(["pr", "view", number, "-R", repo, "--json",
                                  "number,title,url,headRefOid,labels,commits"]))
+        for field, kind in (("number", int), ("title", str), ("url", str), ("headRefOid", str), ("labels", list),
+                            ("commits", list)):
+            if not isinstance(pr.get(field), kind):
+                raise ValueError(f"gh pr view gave no usable {field}")
         author, why = detect_author(pr)
         reviewers, reason = choose_reviewers(author, [l["name"] for l in pr["labels"]], override)
     if not reviewers:
@@ -3367,11 +3371,14 @@ def watch_pr(repo, p, state, seen, ctx):
             continue
         log(f"{key}: running a {r} review{stand_in}")
         try:
-            if cmd_review(str(n), repo, mode="post", only=covers, off=off) != 3:  # 3: nothing was posted
+            if cmd_review(str(n), repo, mode="post", only=covers, off=off) == 3:
+                ctx["runs"] -= 1  # no reviewer started and nothing was posted
+            else:
                 entry.pop(f"failures_{r}", None)
         except (SystemExit, Exception) as e:
             note_config_problem(e)
             if getattr(e, "pr_unread", False):  # no reviewer started, so this is not its failure
+                ctx["runs"] -= 1  # else a PR that never reads would hold a queue sweep at the limit forever
                 log(f"{key}: could not read the PR for the {r} review ({type(e).__name__}); will retry")
                 result = "failed"
                 continue

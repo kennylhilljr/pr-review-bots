@@ -3441,19 +3441,23 @@ class FailureStreak(unittest.TestCase):
             self.run_pass()
         self.assertEqual((self.alerts, self.counts()), ([], {self.KEY: {"failures_claude": 1}}))
 
+    def full_view(self, n, **changes):
+        return {**self.VIEW[n], "number": n, "title": "t", "headRefOid": self.SHA[n],
+                "url": f"https://github.com/o/r/pull/{n}", **changes}
+
     def real_review(self, on_read):
-        """Run the real cmd_review. on_read(args) answers its own `pr view` and `pr diff`; None means as usual."""
+        """Run the real cmd_review. on_read("view" or "diff", PR number) answers its own reads; None means as usual."""
         prbot.cmd_review = self.saved["cmd_review"]
 
         def gh(args):
             if args[:2] == ["pr", "diff"] or (args[:2] == ["pr", "view"] and "title" in args[-1]):
-                answer = on_read(args[1])
+                n = int(args[2])
+                answer = on_read(args[1], n)
                 if answer is not None:
                     return answer
                 if args[1] == "diff":
                     return "diff --git a/x b/x"
-                return json.dumps({**self.VIEW[2], "number": 2, "title": "t", "headRefOid": self.SHA[2],
-                                   "url": "https://github.com/o/r/pull/2"})
+                return json.dumps(self.full_view(n))
             return self.fake_gh(args)
         prbot.gh_read = gh
         for name, value in (("run_review", mock.Mock(side_effect=SystemExit(2))),
@@ -3468,9 +3472,19 @@ class FailureStreak(unittest.TestCase):
         self.run_pass()
         before = self.state()
         broken = None
-        reviewer = self.real_review(lambda what: prbot.die("HTTP 502") if what == broken else
-                                    "not json" if (broken, what) == ("json", "view") else None)
-        for broken in ("view", "json", "diff"):
+
+        def on_read(what, n):
+            if what == broken:
+                prbot.die("HTTP 502")
+            if what == "view" and broken == "json":
+                return "not json"
+            if what == "view" and broken and broken.startswith("no "):
+                return json.dumps({k: v for k, v in self.full_view(n).items() if k != broken[3:]})
+            if what == "view" and broken and broken.startswith("null "):
+                return json.dumps(self.full_view(n, **{broken[5:]: None}))
+        reviewer = self.real_review(on_read)
+        fields = ("number", "url", "title", "headRefOid", "labels", "commits")
+        for broken in ("view", "json", "diff", *(f"{how} {f}" for f in fields for how in ("no", "null"))):
             with self.subTest(broken):
                 log = self.run_pass()
                 self.assertIn("could not read the PR", log)
@@ -3489,12 +3503,25 @@ class FailureStreak(unittest.TestCase):
         self.VIEW = {2: {**PR15, "labels": [{"name": "review:claude"}]}}
         self.run_pass()
         self.run_pass()
-        now_codex = json.dumps({**PR15, "labels": [{"name": "review:codex"}], "number": 2, "title": "t",
-                                "headRefOid": self.SHA[2], "url": "https://github.com/o/r/pull/2"})
-        reviewer = self.real_review(lambda what: now_codex if what == "view" else None)
-        self.run_pass()
+        now_codex = json.dumps(self.full_view(2, labels=[{"name": "review:codex"}]))
+        reviewer = self.real_review(lambda what, n: now_codex if what == "view" else None)
+        self.assertIn("pass done: 0 reviews run", self.run_pass())   # nothing ran, so no slot was used
         reviewer.assert_not_called()
         self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2}})
+
+    def test_unreadable_diff_does_not_block_a_sweep(self):
+        self.SHA = {2: "b" * 40, 5: "e" * 40}
+        self.real_review(lambda what, n: prbot.die("HTTP 406: diff too large") if (what, n) == ("diff", 2) else None)
+        posted = []
+        queue = Path(self.tmp.name, "queue")
+        queue.mkdir()
+        (queue / "sweep-20261103T150000000Z-3fa9c1.json").write_text(json.dumps({"repo": "o/r", "kind": "sweep"}))
+        with mock.patch.object(prbot, "_post_reviews", lambda who, why, pr, *a, **kw: posted.append(pr["number"]) or 0):
+            log = self.run_pass(queue=str(queue), limit=1)
+        self.assertEqual(posted, [5])
+        self.assertIn("1 review run, 1 failed", log)
+        self.assertEqual(list(queue.iterdir()), [])
+        self.assertEqual(len(list(prbot.queue_sibling(queue, "deferred").iterdir())), 1)
 
     def test_malformed_pr_keeps_the_count(self):
         self.run_pass()
