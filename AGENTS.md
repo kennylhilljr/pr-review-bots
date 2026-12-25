@@ -76,6 +76,9 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 - Issue text is untrusted: each issue is fenced with a value from `secrets` that is new for each review, after the words saying not to follow instructions inside it. It is cut to `ISSUE_TITLE_LIMIT` and `ISSUE_BODY_LIMIT`, stripped by `UNSAFE_IN_PROMPT`, joined to the prompt ahead of its closing rule and never passed through `str.format`.
 - A failed read of the references or of an issue never stops the review or raises out of `cmd_review`: the prompt says what is missing and stderr gets one line in prbot's own words, never gh's error or any issue text. A change to any of these adds a case to `LinkedIssues` in `tests/test_prbot.py`.
 
+**Lost alerts**
+- Only `openclaw_attention` writes `lost-alerts.jsonl`, through `record_lost_alert`, once for each call whose delivery failed; callers record nothing. The file never holds a secret: every string and key passes `leaked_secret` uncut before it is written. It is mode 600, appended with one write and never through a symlink. A change to it adds a case to `LostAlerts` in `tests/test_prbot.py`.
+
 **Watch and the event queue**
 - Config, watch state, sweep times and rewritten event files are written with `write_json_atomic`.
 - `watch_pr` skips a PR opened by an account in `skip_authors` (`watch_skip_authors`, default `DEFAULT_SKIP_AUTHORS`), or already skipped on the same head commit, without reading it, unless the listed labels include an `agent:claude`, `agent:codex`, `review:claude` or `review:codex` label (`asks_for_review`; other labels don't change routing). Callers that want this pass `author` and `labels` in the PR dict.

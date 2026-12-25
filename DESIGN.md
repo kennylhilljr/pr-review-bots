@@ -712,6 +712,14 @@ such as iwb's worker bot login. `openclaw_attention` keeps a leading
 `[lowercase-name] ` tag and adds `[prbot]` to a reason without one, so no event
 goes out unnamed. The tag is a login or tool name, never a token.
 
+An alert that can't be delivered goes to `lost-alerts.jsonl` beside the watch
+state. Only `openclaw_attention` writes it, because it is the one place that
+sees every alert and knows whether delivery failed: a caller that also recorded
+would write the same alert twice, and a new caller could forget. The runtime's
+writer redacts secrets, and on this path it never ran, so prbot withholds any
+string in which `leaked_secret` finds something, whole, checked before it is cut
+short. The file is not resent or cleaned up automatically.
+
 ## Test isolation
 
 prbot reads its config, watch state, event queue and OpenClaw event log from

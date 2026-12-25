@@ -2900,23 +2900,96 @@ def source_tagged(reason, limit=100):
     return tag + text[:limit]
 
 
+LOST_STRING_LIMIT = 500    # characters kept of one string in a lost alert
+LOST_ITEM_LIMIT = 100      # values and keys kept from one detail; also ends a detail that contains itself
+LOST_DETAIL_LIMIT = 8000   # characters of encoded detail; a larger one is replaced by a note
+
+
+def _withheld(text):
+    """text, or a note naming the kind of secret it holds. The whole string goes, never just the match."""
+    leak = leaked_secret(text)
+    return f"[withheld: it contains {leak}]" if leak else text
+
+
+def _scrubbed(value, budget):
+    """A JSON-safe copy of value with no secret in any string or key, at most budget[0] values and keys large."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "[cut]"
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        return _withheld(value)[:LOST_STRING_LIMIT]   # checked whole: a cut secret may no longer match
+    if value is None or isinstance(value, bool) or (isinstance(value, int) and value.bit_length() <= 64) \
+            or (isinstance(value, float) and math.isfinite(value)):
+        return value
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if budget[0] <= 0:
+                break
+            name = str(_scrubbed(key, budget))
+            while name in out:   # two withheld keys read the same; keep both values
+                name += "+"
+            out[name] = _scrubbed(item, budget)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        out = []
+        for item in value:
+            if budget[0] <= 0:
+                break
+            out.append(_scrubbed(item, budget))
+        return out
+    return f"[not recorded: a {type(value).__name__}]"   # its text could hold anything
+
+
+def record_lost_alert(reason, detail):
+    """Append an alert OpenClaw did not get to lost-alerts.jsonl, mode 600, as one JSON line. The runtime's
+    redaction never ran, so secrets are withheld here. reason is the caller's uncut one. Returns False, never
+    raises, if the line couldn't be written."""
+    try:
+        detail = _scrubbed(detail, [LOST_ITEM_LIMIT])
+        if len(json.dumps(detail)) > LOST_DETAIL_LIMIT:
+            detail = "[not recorded: too large]"
+        line = (json.dumps({"time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                            "reason": source_tagged(_withheld(reason)), "detail": detail}) + "\n").encode()
+        path = WATCH_STATE.with_name("lost-alerts.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # O_NONBLOCK: opening a FIFO left at this path fails instead of waiting for a reader
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            os.fchmod(fd, 0o600)   # an existing looser file, or a umask that took bits from a new one
+            return os.write(fd, line) == len(line)
+        finally:
+            os.close(fd)
+    except Exception:
+        return False
+
+
 def openclaw_attention(reason, detail):
     """Append an attention.required event to OpenClaw's event log through the runtime's own writer, which locks,
     orders, redacts and truncates. The reason starts with a source tag (source_tagged). Never raises and never
-    blocks GitHub work: returns False if it couldn't."""
-    reason = source_tagged(reason)
+    blocks GitHub work: returns False if it couldn't, after keeping the alert with record_lost_alert."""
+    error = None
     try:
-        if not OPENCLAW_EVENTS.parent.is_dir() or not OPENCLAW_RUNTIME.is_dir():
-            return False
-        if str(OPENCLAW_RUNTIME) not in sys.path:
-            sys.path.insert(0, str(OPENCLAW_RUNTIME))
-        from openclaw_ecc_orchestrator.plugin.events import JsonlEventSink
-        JsonlEventSink(str(OPENCLAW_EVENTS)).emit("attention.required", OPENCLAW_RUN, None,
-                                                  {"reason": reason, "state": "needs-kenny", "detail": detail})
-        return True
+        if OPENCLAW_EVENTS.parent.is_dir() and OPENCLAW_RUNTIME.is_dir():
+            if str(OPENCLAW_RUNTIME) not in sys.path:
+                sys.path.insert(0, str(OPENCLAW_RUNTIME))
+            from openclaw_ecc_orchestrator.plugin.events import JsonlEventSink
+            JsonlEventSink(str(OPENCLAW_EVENTS)).emit(
+                "attention.required", OPENCLAW_RUN, None,
+                {"reason": source_tagged(reason), "state": "needs-kenny", "detail": detail})
+            return True
     except Exception as e:  # OpenClaw being absent or broken must not stop a review or an issue pass
-        print(f"prbot: could not tell OpenClaw: {e}", file=sys.stderr)
-        return False
+        error = e
+    if not record_lost_alert(reason, detail):
+        # fixed text: the runtime's error could repeat the alert
+        print("prbot: could not tell OpenClaw, and could not record the alert in lost-alerts.jsonl", file=sys.stderr)
+    elif error is not None:
+        print(f"prbot: could not tell OpenClaw: {error}", file=sys.stderr)
+    return False
 
 
 def count_findings(review_text):

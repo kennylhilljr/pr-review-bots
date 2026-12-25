@@ -1,5 +1,5 @@
 """Tests for prbot, the Claude Code guard hook and the Codex gh shim. Run: python3 -B -m unittest discover -s tests -t . -v"""
-import base64, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import base64, contextlib, importlib.util, io, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -3428,6 +3428,195 @@ class LinkedIssues(unittest.TestCase):
         self.review(mode="route")
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.ref_reads() + self.issue_reads(), [])
+
+
+class LostAlerts(unittest.TestCase):
+    """Issue 72: an alert OpenClaw never got is kept in one private local file, holding no secret."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        for name, value in (("WATCH_STATE", root / "state" / "watch-state.json"),
+                            ("OPENCLAW_EVENTS", root / "openclaw-events.jsonl"),
+                            ("OPENCLAW_RUNTIME", root / "no-runtime")):
+            patcher = mock.patch.object(prbot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.path = root / "state" / "lost-alerts.jsonl"
+
+    def runtime(self, emit):
+        """A fake runtime whose JsonlEventSink.emit runs `emit`, so no real runtime is imported."""
+        module = type(sys)("openclaw_ecc_orchestrator.plugin.events")
+        module.JsonlEventSink = lambda path: mock.Mock(emit=emit)
+        root = Path(self.tmp.name, "runtime")
+        root.mkdir(exist_ok=True)
+        for patcher in (mock.patch.dict(sys.modules, {"openclaw_ecc_orchestrator": type(sys)("o"),
+                                                      "openclaw_ecc_orchestrator.plugin": type(sys)("p"),
+                                                      module.__name__: module}),
+                        mock.patch.object(sys, "path", list(sys.path)),
+                        mock.patch.object(prbot, "OPENCLAW_RUNTIME", root)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def alert(self, reason="x", detail=None):
+        """openclaw_attention's result and what it printed to stderr."""
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            return prbot.openclaw_attention(reason, {} if detail is None else detail), err.getvalue()
+
+    def records(self):
+        return [json.loads(line) for line in self.path.read_text().splitlines()]
+
+    def test_each_way_of_failing_appends_one_line(self):
+        def broken(*a):
+            raise RuntimeError("broken")
+
+        def no_events_folder():
+            self.runtime(lambda *a: None)
+            prbot.OPENCLAW_EVENTS = Path(self.tmp.name, "gone", "events.jsonl")
+
+        for count, (name, arrange) in enumerate((("missing runtime", lambda: None),
+                                                 ("missing events folder", no_events_folder),
+                                                 ("raising runtime", lambda: self.runtime(broken))), 1):
+            with self.subTest(name):
+                prbot.OPENCLAW_EVENTS = Path(self.tmp.name, "openclaw-events.jsonl")
+                arrange()
+                self.assertFalse(self.alert(f"plan ready: {name}", {"url": "https://github.com/o/r"})[0])
+                self.assertEqual(len(self.records()), count)
+                last = self.records()[-1]
+                self.assertEqual((last["reason"], last["detail"]),
+                                 (f"[prbot] plan ready: {name}", {"url": "https://github.com/o/r"}))
+                self.assertRegex(last["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+
+    def test_a_delivered_alert_appends_nothing(self):
+        sent = []
+        self.runtime(lambda *a: sent.append(a))
+        self.assertTrue(self.alert()[0])
+        self.assertEqual(len(sent), 1)
+        self.assertFalse(self.path.exists())
+
+    def test_two_lost_alerts_give_two_lines(self):
+        self.alert("one", {"text": "a\nb\u2028c\udcff"})
+        self.alert("two")
+        self.assertEqual([r["reason"] for r in self.records()], ["[prbot] one", "[prbot] two"])
+
+    def test_the_file_is_private(self):
+        old = os.umask(0o277)
+        try:
+            self.path.parent.mkdir(mode=0o700)
+            os.chmod(self.path.parent, 0o700)
+            self.alert()
+        finally:
+            os.umask(old)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.path.chmod(0o644)
+        self.alert()
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.records()), 2)
+
+    def test_a_symlink_is_not_followed(self):
+        target = Path(self.tmp.name, "target")
+        target.write_text("keep")
+        target.chmod(0o644)
+        self.path.parent.mkdir()
+        self.path.symlink_to(target)
+        ok, err = self.alert()
+        self.assertFalse(ok)
+        self.assertEqual((target.read_text(), target.stat().st_mode & 0o777), ("keep", 0o644))
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_secrets_never_reach_the_file(self):
+        # built from parts so scripts/check.sh's secret scan doesn't flag this file
+        token = "gh" + "p_" + "aB3x" * 9
+        key = "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\nMIIEowSECRETBODY"
+        for secret, mark, kind in ((token, token[:8], "a GitHub token"),
+                                   (key, "SECRETBODY", "a private key block"),
+                                   ("~/.ssh/id_hidden", "id_hidden", "a path to a private home folder"),
+                                   (str(Path.home()) + "/notes.txt", str(Path.home()), "home folder path")):
+            for name, reason, detail in (
+                    ("reason", f"bad {secret}", {}),
+                    # the reason is cut to 100 characters; a secret cut in half must not get through
+                    ("cut reason", "r" * 90 + " " + secret, {}),
+                    ("value", "x", {"a": secret}),
+                    ("cut value", "x", {"a": "v" * 495 + " " + secret}),
+                    ("nested", "x", {"a": [{"b": (secret,)}]}),
+                    ("key", "x", {"a": {secret: 1}}),
+                    ("bytes", "x", {"a": secret.encode()}),
+                    ("set", "x", {"a": {secret}}),
+                    ("detail", "x", secret)):
+                with self.subTest(kind=kind, where=name):
+                    self.path.unlink(missing_ok=True)
+                    self.alert(reason, detail)
+                    text = self.path.read_text()
+                    self.assertNotIn(mark, text)
+                    self.assertNotIn(mark[:6], text)
+                    self.assertIn(kind, text)
+
+    def test_two_secret_keys_keep_both_values(self):
+        self.alert("x", {"~/.ssh/a": 1, "~/.ssh/b": 2})
+        self.assertEqual(sorted(self.records()[0]["detail"].values()), [1, 2])
+
+    def test_a_detail_json_cannot_encode_does_not_raise(self):
+        cycle = []
+        cycle.extend([cycle] * 100)
+        for name, detail in (("object", {"a": object()}), ("cycle", cycle), ("nan", {"a": float("nan")}),
+                             ("huge int", {"a": 10 ** 10000}), ("tuple key", {(1, 2): b"\xff"})):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                self.assertFalse(self.alert("x", detail)[0])
+                line = self.path.read_text()
+                json.loads(line, parse_constant=self.fail)
+                self.assertLess(len(line), 10000)
+
+    def test_a_record_stays_small(self):
+        self.alert("x", {"a": "y" * 100000, "b": ["z" * 100000] * 1000})
+        self.assertLess(self.path.stat().st_size, 10000)
+
+    def test_an_unwritable_record_prints_one_line_without_the_alert(self):
+        def broken(type, run, unit, data):
+            raise RuntimeError(json.dumps(data))
+
+        def fifo():
+            os.mkfifo(self.path)   # opening it for writing must not block
+
+        for name, arrange in (("directory", self.path.mkdir), ("fifo", fifo),
+                              ("full disk", lambda: None)):
+            for runtime in ("missing", "raising"):
+                with self.subTest(name, runtime=runtime):
+                    self.path.parent.mkdir(exist_ok=True)
+                    arrange()
+                    prbot.OPENCLAW_RUNTIME = Path(self.tmp.name, "no-runtime")
+                    if runtime == "raising":
+                        self.runtime(broken)
+                    full = mock.patch.object(prbot.os, "write", side_effect=OSError(28, "No space left"))
+                    with full if name == "full disk" else contextlib.nullcontext():
+                        ok, err = self.alert("SECRET-REASON", {"a": "SECRET-DETAIL"})
+                    self.assertFalse(ok)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertNotIn("SECRET", err)
+                    if self.path.is_dir():
+                        self.path.rmdir()
+                    else:
+                        self.path.unlink(missing_ok=True)
+
+    def test_a_lost_review_alert_leaves_one_record(self):
+        pr = {"number": 20, "title": "T", "url": "https://github.com/o/r/pull/20", "headRefOid": "a" * 40,
+              "labels": [], "commits": []}
+        done = subprocess.CompletedProcess([], 0, stdout="https://github.com/o/r/pull/20#r1\n", stderr="")
+        with mock.patch.object(prbot, "load_config", lambda: {}), \
+             mock.patch.object(prbot, "gh_read", lambda args: json.dumps(pr) if args[1] == "view" else "diff"), \
+             mock.patch.object(prbot, "detect_author", lambda pr: (None, "test")), \
+             mock.patch.object(prbot, "choose_reviewers", lambda *a: (["claude"], "test")), \
+             mock.patch.object(prbot, "bot_config", lambda b: {"slug": f"{b}-pr-gh"}), \
+             mock.patch.object(prbot, "run_review", lambda *a: ("P1 a bug", None)), \
+             mock.patch.object(prbot, "review_body", lambda r, why, pr, text, *a: text), \
+             mock.patch.object(prbot, "installation_token", lambda *a: "tok"), \
+             mock.patch.object(prbot, "_real_gh", lambda: "gh"), \
+             mock.patch.object(prbot, "repo_from_git", lambda: None), \
+             mock.patch.object(prbot.subprocess, "run", lambda *a, **k: done), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(prbot.cmd_review("20", repo="o/r"), 0)
+        self.assertEqual([r["reason"] for r in self.records()], ["[claude-pr-gh] review findings: o/r#20"])
 
 
 class ReviewLeak(unittest.TestCase):
