@@ -3263,6 +3263,216 @@ class WatchQueue(unittest.TestCase):
         self.assertIn("another watch run holds the lock", log)
 
 
+class FailureStreak(unittest.TestCase):
+    """Issue 75: one alert when a PR's reviews by one agent have failed three times in a row."""
+    VIEW = {n: PR15 for n in (2, 5)}   # codex wrote both, so claude reviews
+    LIST_EXTRA = {}
+    BOTH = {**PR15, "labels": [{"name": "review:claude"}, {"name": "review:codex"}]}
+    KEY = "o/r#2@" + "b" * 10
+    tearDown = Watch.tearDown
+    fake_gh = WatchQueue.fake_gh
+    CLOSED = ()
+
+    def setUp(self):
+        Watch.setUp(self)
+        self.SHA = {2: "b" * 40}
+        self.drafts, self.failing, self.returns, self.listed = set(), {(2, "claude")}, None, []
+        self.now = time.time()
+        for patcher in (mock.patch.object(time, "time", lambda: self.now),
+                        mock.patch.dict(prbot.LIMITS_NOTED, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def fake_review(n, repo, mode, only, off=None):
+            self.runs.append((int(n), only[0]))
+            if (int(n), only[0]) in self.failing:
+                raise SystemExit("raw reviewer output")
+            return self.returns
+        prbot.cmd_review = fake_review
+
+    def run_pass(self, wait=True, **kw):
+        if wait:
+            self.now += prbot.RETRY_AFTER + 1
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            prbot.cmd_watch(**kw)
+        return out.getvalue()
+
+    def queue_pass(self, number=2):
+        queue = Path(self.tmp.name, "queue")
+        queue.mkdir(exist_ok=True)
+        (queue / "20261103T141500000Z-event.json").write_text(
+            json.dumps({"repo": "o/r", "kind": "pull_request", "number": number}))
+        return self.run_pass(queue=str(queue))
+
+    def state(self):
+        return json.loads(prbot.WATCH_STATE.read_text())
+
+    def counts(self):
+        """{key: the failure counts in that entry}, for the entries that hold any."""
+        found = {k: {f: v for f, v in e.items() if f.startswith("failures_")} for k, e in self.state().items()}
+        return {k: v for k, v in found.items() if v}
+
+    def test_third_failure_sends_one_alert(self):
+        for alerts in (0, 0, 1, 1, 1):
+            self.run_pass()
+            self.assertEqual(len(self.alerts), alerts)
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 5}})
+        reason, detail = self.alerts[0]
+        self.assertTrue(reason.startswith("[claude-pr-gh] "), reason)
+        self.assertIn("o/r#2", reason)
+        self.assertEqual(detail, {"url": "https://github.com/o/r/pull/2", "agent": "claude", "failures": 3,
+                                  "commit": "b" * 10})
+
+    def test_success_resets_the_count(self):
+        for _ in range(3):
+            self.run_pass()
+        self.failing = set()
+        self.run_pass()
+        self.assertEqual(self.counts(), {})
+        self.failing = {(2, "claude")}
+        for alerts in (1, 1, 2, 2):
+            self.run_pass()
+            self.assertEqual(len(self.alerts), alerts)
+
+    def test_return_of_3_is_not_a_success(self):
+        self.run_pass()
+        self.failing, self.returns = set(), 3
+        self.run_pass()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 1}})
+
+    def test_count_carries_to_a_new_head_in_a_full_pass(self):
+        self.run_pass()
+        self.run_pass()
+        self.SHA = {2: "f" * 40}
+        self.run_pass()
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.alerts[0][1]["commit"], "f" * 10)
+        self.assertEqual(self.counts(), {"o/r#2@" + "f" * 10: {"failures_claude": 3}})
+
+    def test_queue_run_moves_the_count_and_the_old_entry_cannot_bring_it_back(self):
+        self.queue_pass()
+        self.queue_pass()
+        first = self.state()[self.KEY]["failed_claude"]
+        self.SHA, self.failing = {2: "f" * 40}, set()
+        self.queue_pass()
+        self.assertEqual(self.state()[self.KEY], {"failed_claude": first})   # the old head's entry stays
+        self.assertEqual(self.counts(), {})
+        self.SHA, self.failing = {2: "9" * 40}, {(2, "claude")}
+        for alerts in (0, 0, 1):
+            self.queue_pass()
+            self.assertEqual(len(self.alerts), alerts)
+
+    def test_queue_run_carries_the_count_to_a_new_head_and_back(self):
+        self.queue_pass()
+        self.SHA = {2: "f" * 40}
+        self.queue_pass()
+        self.assertEqual(self.counts(), {"o/r#2@" + "f" * 10: {"failures_claude": 2}})
+        self.SHA = {2: "b" * 40}   # a force push back to the first head
+        self.queue_pass()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 3}})
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_a_draft_push_keeps_the_count(self):
+        self.run_pass()
+        self.run_pass()
+        self.SHA, self.drafts = {2: "f" * 40}, {2}
+        fake_gh = prbot.gh_read
+
+        def draft_gh(args):
+            out = fake_gh(args)
+            if args[:2] != ["pr", "list"]:
+                return out
+            return json.dumps([{**p, "isDraft": p["number"] in self.drafts} for p in json.loads(out)])
+        prbot.gh_read = draft_gh
+        self.run_pass()
+        self.drafts = set()
+        self.run_pass()
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_agents_and_prs_are_counted_apart(self):
+        self.SHA = {2: "b" * 40, 5: "e" * 40}
+        self.VIEW = {2: self.BOTH, 5: PR15}
+        self.failing = {(2, "claude"), (2, "codex"), (5, "claude")}
+        self.run_pass(limit=9)
+        self.run_pass(limit=9)
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2, "failures_codex": 2},
+                                         "o/r#5@" + "e" * 10: {"failures_claude": 2}})
+        self.failing = {(2, "codex")}
+        self.run_pass(limit=9)
+        self.assertEqual([(d["url"][-1], d["agent"]) for _, d in self.alerts], [("2", "codex")])
+        self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 3}})
+
+    def test_a_failing_stand_in_counts_against_itself(self):
+        config = prbot.load_config()
+        prbot.load_config = lambda: {**config, "agents_off": {"claude": "2999-01-01T00:00:00+00:00"}}
+
+        def failing_stand_in(n, repo, mode, only, off=None):
+            self.assertEqual((only, sorted(off)), (["claude"], ["claude"]))   # codex runs, covering claude
+            raise SystemExit(2)
+        prbot.cmd_review = failing_stand_in
+        for _ in range(3):
+            self.run_pass()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 3}})
+        self.assertTrue(self.alerts[0][0].startswith("[codex-pr-gh] "))
+
+    def test_waiting_out_the_retry_delay_changes_nothing(self):
+        self.run_pass()
+        self.run_pass(wait=False)
+        self.assertEqual((len(self.runs), self.counts()), (1, {self.KEY: {"failures_claude": 1}}))
+
+    def test_usage_limit_that_turns_the_agent_off_does_not_count(self):
+        self.run_pass()
+        self.run_pass()
+
+        def limited(n, repo, mode, only, off=None):
+            if only == ["claude"] and "claude" not in (off or {}):
+                prbot.record_usage_limit("claude", self.now + 86400)
+                raise SystemExit(2)
+        prbot.cmd_review = limited
+        self.run_pass()
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2}})
+
+    def test_failing_to_read_the_pr_does_not_count(self):
+        self.run_pass()
+        prbot.gh_read = lambda args: self.fake_gh(args) if args[:2] == ["pr", "list"] else prbot.die("HTTP 502")
+        for _ in range(3):
+            self.run_pass()
+        self.assertEqual((self.alerts, self.counts()), ([], {self.KEY: {"failures_claude": 1}}))
+
+    def test_old_state_file_counts_from_zero(self):
+        prbot.WATCH_STATE.write_text(json.dumps({self.KEY: {"failed_claude": self.now}}))
+        self.run_pass()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 1}})
+
+    def test_bad_counts_are_dropped_with_a_log_line(self):
+        for bad in (True, 0, -1, 1.5, "2"):
+            for agent in ("claude", "codex"):
+                with self.subTest(bad=bad, agent=agent):
+                    prbot.WATCH_STATE.write_text(json.dumps({self.KEY: {f"failures_{agent}": bad}}))
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(prbot.load_watch_state(), {})
+                    self.assertIn(f"dropping entry {self.KEY!r}: failures_{agent}", out.getvalue())
+
+    def test_dry_run_changes_no_count_and_sends_nothing(self):
+        self.run_pass()
+        self.run_pass()
+        before = prbot.WATCH_STATE.read_text()
+        self.SHA = {2: "f" * 40}
+        self.run_pass(dry_run=True)
+        self.assertEqual((prbot.WATCH_STATE.read_text(), self.alerts), (before, []))
+
+    def test_undelivered_alert_is_kept_once(self):
+        prbot.openclaw_attention = self.saved["openclaw_attention"]
+        lost = Path(self.tmp.name, "lost-alerts.jsonl")
+        with mock.patch.object(prbot, "OPENCLAW_RUNTIME", Path(self.tmp.name, "no-runtime")):
+            for lines in (0, 0, 1, 1):
+                self.run_pass()
+                self.assertEqual(len(lost.read_text().splitlines()) if lost.exists() else 0, lines)
+        self.assertNotIn("raw reviewer output", lost.read_text())
+
+
 class QueueRejectionAlerts(unittest.TestCase):
     """Issue 73: every file the queue rejects sends one alert. Borrows the WatchQueue fixture, not its tests."""
     SHA, VIEW, LIST_EXTRA, CLOSED = WatchQueue.SHA, WatchQueue.VIEW, WatchQueue.LIST_EXTRA, WatchQueue.CLOSED

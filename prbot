@@ -3003,6 +3003,7 @@ def count_findings(review_text):
 WATCH_STATE = CONFIG_DIR / "watch-state.json"
 WATCH_LIMIT = 3          # model runs per pass, so a backlog can't start a burst of reviews
 RETRY_AFTER = 3600       # seconds before retrying a reviewer that failed (usage limit, outage)
+ALERT_AFTER_FAILURES = 3   # failed reviews in a row, per PR and agent, that send one alert
 REVIEWED = re.compile(r"Reviewed commit `([0-9a-f]{7,40})`")
 
 
@@ -3035,7 +3036,8 @@ STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
 
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
-    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>}. An older
+    "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>,
+    "failures_claude": <failed reviews in a row>}. An older
     version also wrote "retry_not_before_codex": <unix time>, which adopt_old_holds takes out."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
@@ -3051,6 +3053,9 @@ def state_entry_problem(key, entry, now):
         elif k in (f"retry_not_before_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
+        elif k in (f"failures_{a}" for a in AGENTS):
+            if type(v) is not int or v < 1:
+                return f"{k} is not a whole number of 1 or more"
         elif k in (f"failed_{a}" for a in AGENTS):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
                 return f"{k} is not a time"
@@ -3245,6 +3250,18 @@ def watch_setup(dry_run, limit, baseline):
 RESULT_RANK = ("done", "limit", "later", "failed").index   # for max(): the worst result of several wins
 
 
+def take_failure_counts(state, key):
+    """The failure counts held by the other commits' entries of key's PR, removed from them. The counts follow
+    the PR, so only the entry of its latest head may hold them: a queue run keeps the older entries."""
+    prefix, counts = key.split("@", 1)[0] + "@", {}
+    for other, entry in state.items():
+        if other != key and other.startswith(prefix):
+            for field in (f"failures_{a}" for a in AGENTS):
+                if field in entry:
+                    counts[field] = max(entry.pop(field), counts.get(field, 0))
+    return counts
+
+
 def watch_pr(repo, p, state, seen, ctx):
     """The watcher's decision for one PR. p has number, isDraft and headRefOid, plus state when it comes from
     `gh pr view`, and author and labels when the caller asked for them. With those, a PR opened by an account in
@@ -3253,12 +3270,20 @@ def watch_pr(repo, p, state, seen, ctx):
     because this run used up its limit, "later" when a review waits out the retry delay after a failure, needs
     a reviewer bot that is not registered or not installed, or both agents are off, and "failed" when the PR could not be read or a
     review failed. With several reviewers the worst one wins."""
-    if p["isDraft"] or p.get("state", "OPEN") != "OPEN":
+    if p.get("state", "OPEN") != "OPEN":
         return "done"
     log, installed = watch_log, ctx["installed"]
     n, sha = p["number"], p["headRefOid"]
     key = f"{repo}#{n}@{sha[:10]}"
+    moved = take_failure_counts(state, key)
+    if p["isDraft"]:
+        # a full pass prunes what it did not see, so a draft with a count keeps an entry
+        entry = {**state.get(key, {}), **moved}
+        if any(f"failures_{a}" in entry for a in AGENTS):
+            seen[key] = entry
+        return "done"
     entry = seen[key] = state.get(key, {})
+    entry.update(moved)
     if ctx["baseline"]:
         entry["baseline"] = True
         log(f"{key}: marked as seen; it will not be reviewed unless new commits arrive")
@@ -3322,7 +3347,8 @@ def watch_pr(repo, p, state, seen, ctx):
             continue
         log(f"{key}: running a {r} review{stand_in}")
         try:
-            cmd_review(str(n), repo, mode="post", only=covers, off=off)
+            if cmd_review(str(n), repo, mode="post", only=covers, off=off) != 3:  # 3: nothing was posted
+                entry.pop(f"failures_{r}", None)
         except (SystemExit, Exception) as e:
             note_config_problem(e)
             now_off = agents_off(ctx.get("agents_off"))
@@ -3335,6 +3361,12 @@ def watch_pr(repo, p, state, seen, ctx):
                     result = max(result, "later", key=rank)
                 continue
             entry[f"failed_{r}"] = time.time()
+            failures = entry[f"failures_{r}"] = entry.get(f"failures_{r}", 0) + 1
+            if failures == ALERT_AFTER_FAILURES:
+                login = next(slug for slug, a in ctx["slugs"].items() if a == r)[:-len("[bot]")]
+                openclaw_attention(f"[{login}] review failed {failures} times in a row: {repo}#{n}",
+                                   {"url": f"https://github.com/{repo}/pull/{n}", "agent": r,
+                                    "failures": failures, "commit": sha[:10]})
             log(f"{key}: {r} review failed ({type(e).__name__}); retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
     return result
