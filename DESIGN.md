@@ -603,7 +603,10 @@ already looked at those PRs, so the queue job's recheck finds the reviewed
 commit and costs only GitHub reads. Entries that can never succeed (bad JSON,
 other event kinds, repositories the bots don't cover, stray files such as
 `.DS_Store`, and events deferred 24 times) move to `prbot-rejected/` and stay
-there as evidence until someone clears it. The router publishes by renaming a
+there as evidence until someone clears it. Since nothing else reads that
+directory, each file moved there sends one OpenClaw alert. The alert goes out
+only after the move succeeds, so a dry run or a vanished file sends none, and
+both ways in (unusable, or given up on) share one helper. The router publishes by renaming a
 finished file into the queue, but a file that is not valid JSON still gets 30
 seconds to settle before it is rejected, in case some other writer is
 mid-write. The state file is written through a temp file and `os.replace`,

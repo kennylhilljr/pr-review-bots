@@ -3559,14 +3559,32 @@ def parse_queue_event(path):
     return "pull_request", repo, n
 
 
+def malformed_event_ids(path):
+    """(repo, PR number) from an event parse_queue_event refused, each None unless valid on its own. Only for
+    naming the event in an alert, never for handling it."""
+    try:
+        ev = json.loads(path.read_text())
+    except (OSError, ValueError):   # gone or changed since it was parsed
+        return None, None
+    if not isinstance(ev, dict):
+        return None, None
+    repo, n = ev.get("repo"), ev.get("number")
+    if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+        repo = None
+    if ev.get("kind") != "pull_request" or isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        n = None
+    return repo, n
+
+
 def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
     """Handle each PR named in the event queue once, with the same decisions as a full pass. launchd relaunches
     the job for as long as the directory has anything in it, so only PRs held back by this run's limit stay (each
     run reviews at least one PR, so a burst drains a run at a time). A PR's files are deleted when nothing is
     left to do on it, moved to <queue>-deferred (with an attempts count) when a review fails or waits out the
     retry delay, and anything that can never be handled is moved to <queue>-rejected. The hourly full pass
-    moves the deferred files back. Returns 2 if any PR failed or the repository lookup failed. The caller holds
-    the watch lock and has already checked qdir with checked_queue_dir."""
+    moves the deferred files back. Each file moved to <queue>-rejected sends one alert. Returns 2 if any PR
+    failed or the repository lookup failed. The caller holds the watch lock and has already checked qdir with
+    checked_queue_dir."""
     problem = queue_config_problem()  # cmd_watch checked already; this covers a direct call
     if problem is not None:
         report_queue_config_problem(problem, "every file")
@@ -3583,10 +3601,20 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             except FileNotFoundError:
                 pass
 
-    def reject(path, why):
-        act(f"move to {rejected}", path, why, lambda: move_into(path, rejected))
+    def move_to_rejected(path, why, problem, repo=None, number=None, data=None):
+        """The one way into <queue>-rejected: one alert for each file that was really moved. A dry run never gets
+        here, and a file gone before the move raises out of move_into. Names only, never absolute paths."""
+        def move():
+            stored = move_into(path, rejected, data).name   # renamed when an older rejected file has the name
+            known = {k: v for k, v in (("queued_as", path.name if stored != path.name else None),
+                                       ("repo", repo), ("number", number)) if v is not None}
+            openclaw_attention(problem, {"file": stored, "why": why, **known, "moved_to": rejected.name})
+        act(f"move to {rejected}", path, why, move)
 
-    def defer(path, why):
+    def reject(path, why, problem, repo=None, number=None):
+        move_to_rejected(path, why, f"queue file rejected: {problem}", repo, number)
+
+    def defer(path, why, repo=None, number=None):
         try:
             ev = json.loads(path.read_text())
         except FileNotFoundError:
@@ -3598,15 +3626,15 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             attempts = 0
         ev["attempts"] = attempts + 1
         if ev["attempts"] >= MAX_ATTEMPTS:
-            act(f"move to {rejected}", path, f"{why}; giving up after {ev['attempts']} attempts",
-                lambda: move_into(path, rejected, ev))
+            move_to_rejected(path, f"{why}; giving up after {ev['attempts']} attempts",
+                             f"queue file given up after {ev['attempts']} attempts", repo, number, ev)
         else:
             act(f"move to {deferred}", path, f"{why}; attempt {ev['attempts']}", lambda: move_into(path, deferred, ev))
 
     files, unsupported = queue_entries(qdir)
     for path in unsupported:  # os.replace moves the entry itself: a directory whole, a symlink as a link
         kind = "a directory" if os.path.isdir(path) and not os.path.islink(path) else "not an event file"
-        reject(path, kind)
+        reject(path, kind, "not an event file")
     events, sweeps = [], []
     for path in files:
         try:
@@ -3623,10 +3651,11 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             if -CLOCK_SKEW <= age < QUEUE_SETTLE:
                 watch_log(f"queue: leaving {path.name} for now: not valid JSON yet, written {age:.0f}s ago")
                 continue
-            reject(path, f"not valid JSON, written {age:.0f}s ago")
+            reject(path, f"not valid JSON, written {age:.0f}s ago", "not valid JSON")
             continue
         if ev is None:
-            reject(path, "not a pull_request event with a valid repo and number, nor a sweep")
+            reject(path, "not a pull_request event with a valid repo and number, nor a sweep", "not a queue event",
+                   *malformed_event_ids(path))
         else:
             (sweeps if ev[0] == "sweep" else events).append((path, ev))
     if not events and not sweeps:
@@ -3642,34 +3671,37 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             watch_log(f"queue: config problem during the run, deferring the event files: {problem}")
         else:
             watch_log(f"queue: could not look up the repositories the bots are installed on ({e!r})")
-        for path, _ in events + sweeps:
-            defer(path, "repository lookup failed")
+        for path, (_, repo, n) in events + sweeps:
+            defer(path, "repository lookup failed", repo, n)
         return 2
     covered = {r.lower(): r for r in set().union(*ctx["installed"].values())}
     complete = not ctx["gaps"]  # only a full inventory of every bot can call a repository unknown
     failed = 1 if ctx["lookup_failed"] else 0
     uncovered = 0
 
-    def not_covered(path, repo, label=""):
+    def not_covered(path, repo, label="", number=None):
         nonlocal uncovered
         if complete:
-            reject(path, f"{label}{repo}: {repo} is not a repository the bots are installed on")
+            reject(path, f"{label}{repo}: {repo} is not a repository the bots are installed on",
+                   "repository not covered", repo, number)
         else:
             uncovered += 1
-            defer(path, f"{label}{repo}: {repo} is not in the bot inventory, which is incomplete")
+            defer(path, f"{label}{repo}: {repo} is not in the bot inventory, which is incomplete", repo, number)
 
     groups = {}
     for path, (_, repo, n) in events:
         if repo.lower() not in covered:
-            not_covered(path, repo, "event for ")
+            not_covered(path, repo, "event for ", n)
         else:
             groups.setdefault((covered[repo.lower()], n), []).append(path)
     sweep_paths, sweep_repos = [], set()  # None in sweep_repos means every covered repository
+    sweep_named = {}  # sweep file -> the repository it names, or None
     for path, (_, repo, _) in sweeps:
         if repo is not None and repo.lower() not in covered:
             not_covered(path, repo, "sweep of ")
             continue
         sweep_paths.append(path)
+        sweep_named[path] = repo
         sweep_repos.add(covered[repo.lower()] if repo is not None else None)
     if uncovered and not failed:
         failed = 1  # events can't be placed until the configuration is fixed: say so with the exit code
@@ -3692,7 +3724,7 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             if result == "done":
                 act("delete", path, f"{repo}#{n} handled", path.unlink)
             else:
-                defer(path, f"{repo}#{n} {'failed' if result == 'failed' else 'has to wait'}")
+                defer(path, f"{repo}#{n} {'failed' if result == 'failed' else 'has to wait'}", repo, n)
         failed += result == "failed"
     swept = {}
     if sweep_paths:  # after the PR events, which are more precise; PRs they just handled are skipped
@@ -3736,7 +3768,7 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             watch_log("queue: sweep is over this run's limit; leaving it in the queue for the next run")
         elif sweep_failed:
             for path in sweep_paths:
-                defer(path, "sweep failed or was incomplete")
+                defer(path, "sweep failed or was incomplete", sweep_named[path])
         else:
             for path in sweep_paths:  # only the files listed at the start; a sweep written since waits its turn
                 act("delete", path, "sweep done", path.unlink)
