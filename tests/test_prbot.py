@@ -3696,6 +3696,52 @@ class FailureStreak(unittest.TestCase):
         self.assertEqual([(d["url"][-1], d["agent"]) for _, d in self.alerts], [("2", "codex")])
         self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 3}})
 
+    def post_review(self, agent, stand_in=None):
+        """A review of PR 2's current head on GitHub, as prbot posts it."""
+        body = prbot.review_body(agent, "cross-review", {"headRefOid": self.SHA[2]}, "Nothing to report.",
+                                 stand_in=stand_in)
+        self.reviews.setdefault(2, []).append([f"{agent}-pr-gh[bot]", body])
+
+    def test_a_by_hand_success_resets_the_count_once_the_watcher_sees_it(self):
+        self.VIEW = {2: PR18}   # claude wrote it, so codex reviews
+        self.failing = {(2, "codex")}
+        for _ in range(3):
+            self.run_pass()
+        self.assertEqual(len(self.alerts), 1)
+        self.post_review("codex")   # `prbot review` run by hand
+        self.run_pass()
+        self.assertEqual(self.counts(), {})
+        self.SHA = {2: "f" * 40}
+        for alerts in (1, 1, 2):
+            self.run_pass()
+            self.assertEqual(len(self.alerts), alerts)
+        self.assertEqual(self.counts(), {"o/r#2@" + "f" * 10: {"failures_codex": 3}})
+
+    def test_a_stand_in_review_does_not_reset_the_covered_agents_count(self):
+        self.VIEW = {2: self.BOTH}
+        self.failing = {(2, "claude"), (2, "codex")}
+        self.run_pass()
+        self.run_pass()
+        self.post_review("claude", prbot.stand_in_note("claude", ["codex"], {"codex": (self.now + 3600, "usage limit")}))
+        self.run_pass()
+        # claude posted it, so only claude's streak ends
+        self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 2}})
+
+    def test_a_failed_review_by_hand_changes_no_count(self):
+        self.VIEW = {2: self.BOTH}
+        self.failing = {(2, "claude"), (2, "codex")}
+        self.run_pass()
+        self.run_pass()
+        before = self.state()
+        reviewer = self.real_review(lambda what, n: None)   # the reviewer itself fails
+        for agent in ("claude", "codex"):
+            with self.subTest(agent), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                prbot.cmd_review("2", "o/r", override=agent)
+        self.assertEqual(reviewer.call_count, 2)
+        self.assertEqual((self.state(), self.alerts), (before, []))
+        self.run_pass(wait=False)   # the watcher finds no review on GitHub
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2, "failures_codex": 2}})
+
     def test_a_failing_stand_in_counts_against_itself(self):
         config = prbot.load_config()
         prbot.load_config = lambda: {**config, "agents_off": {"claude": "2999-01-01T00:00:00+00:00"}}
