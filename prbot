@@ -3287,8 +3287,9 @@ def watch_pr(repo, p, state, seen, ctx):
             return "done"
         entry.pop("skipped", None)
         todo = [r for r in reviewers if r not in reviewed_by(repo, n, sha, ctx["slugs"])]
-    except SystemExit:
-        log(f"{key}: could not read the PR; will retry")
+    except (SystemExit, Exception) as e:
+        note_config_problem(e)
+        log(f"{key}: could not read the PR ({type(e).__name__}); will retry")
         return "failed"
     result, rank = "done", RESULT_RANK
     off = agents_off(ctx.get("agents_off"))
@@ -3322,18 +3323,19 @@ def watch_pr(repo, p, state, seen, ctx):
         log(f"{key}: running a {r} review{stand_in}")
         try:
             cmd_review(str(n), repo, mode="post", only=covers, off=off)
-        except SystemExit:
+        except (SystemExit, Exception) as e:
+            note_config_problem(e)
             now_off = agents_off(ctx.get("agents_off"))
             if r in now_off:  # its usage ran out in this run: plan what is still owed again, without it
                 off = now_off
                 runs, waiting = plan_reviews(covers + [a for _, c in runs for a in c], off)
-                log(f"{key}: no {r} review; {off_text(r, off)}")
+                log(f"{key}: no {r} review ({type(e).__name__}); {off_text(r, off)}")
                 if waiting:
                     log(f"{key}: the review waits; {' and '.join(off_text(a, off) for a in AGENTS)}")
                     result = max(result, "later", key=rank)
                 continue
             entry[f"failed_{r}"] = time.time()
-            log(f"{key}: {r} review failed; retrying in {RETRY_AFTER // 60} minutes")
+            log(f"{key}: {r} review failed ({type(e).__name__}); retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
     return result
 
@@ -3349,14 +3351,28 @@ def watch_repos(repos, state, seen, ctx, skip=(), swept=None):
         try:
             prs = json.loads(gh_read(["pr", "list", "-R", repo, "--state", "open", "--limit", "100",
                                       "--json", "number,isDraft,headRefOid,author,labels"]))
-        except SystemExit:
-            watch_log(f"{repo}: could not list PRs; skipping this pass")
+            if not isinstance(prs, list):
+                raise TypeError("the PR list is not a list")
+        except (SystemExit, Exception) as e:
+            note_config_problem(e)
+            watch_log(f"{repo}: could not list PRs ({type(e).__name__}); skipping this pass")
             unlisted.add(repo)
             continue
         here = set()
         for p in prs:
-            if (repo, p["number"]) not in skip:
-                here.add(watch_pr(repo, p, state, seen, ctx))
+            try:
+                if (repo, p["number"]) not in skip:
+                    here.add(watch_pr(repo, p, state, seen, ctx))
+            except (SystemExit, Exception) as e:
+                note_config_problem(e)
+                n = p.get("number") if isinstance(p, dict) else None
+                name, prefix = (f"{repo}#{n}", f"{repo}#{n}@") if type(n) is int else (repo, f"{repo}#")
+                watch_log(f"{name}: could not handle the PR ({type(e).__name__}); will retry")
+                # a full pass prunes what it did not see, so carry over what was known about this PR
+                for k, v in state.items():
+                    if k.startswith(prefix):
+                        seen.setdefault(k, v)
+                here.add("failed")
         outcomes |= here
         if swept is not None and here <= {"done", "later"}:
             swept[repo] = started
@@ -3395,7 +3411,9 @@ def note_config_problem(e):
 def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
     """One pass over open PRs on every repo the bots are installed on. launchd runs this every hour as a backstop
     for the event queue. --baseline marks the commits open right now as seen without reviewing them, so only new
-    ones get reviews. With queue, only the PRs named in that event queue directory are handled."""
+    ones get reviews. With queue, only the PRs named in that event queue directory are handled.
+    Every PR is tried; returns 2 afterwards if a PR failed, a repository could not be listed or a bot's
+    installation lookup failed."""
     # before the lock and before anything moves: a bad config is reported on every run, even one that finds the
     # lock taken, and every queue file stays put. launchd relaunches at most once per ThrottleInterval (60s).
     _config_noted.clear()
@@ -3425,7 +3443,7 @@ def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
         ctx = watch_setup(dry_run, limit, baseline)
         swept = {}
         everything = set().union(*ctx["installed"].values())
-        _, unlisted = watch_repos(everything, state, seen, ctx, swept=swept)
+        outcomes, unlisted = watch_repos(everything, state, seen, ctx, swept=swept)
         if not dry_run:
             save_sweep_times(swept, keep=None if ctx["gaps"] else everything)
             if ctx["gaps"]:  # some repos were never looked at, so nothing can be called closed: merge, don't prune
@@ -3436,7 +3454,7 @@ def cmd_watch(dry_run=False, limit=WATCH_LIMIT, baseline=False, queue=None):
             save_watch_state(seen)
         runs = ctx["runs"]
         watch_log(f"pass done: {runs} review{'s' if runs != 1 else ''} {'planned' if dry_run else 'run'}")
-        code = 2 if ctx["lookup_failed"] else 0
+        code = 2 if ctx["lookup_failed"] or unlisted or "failed" in outcomes else 0
         if not dry_run:
             qdir, why = checked_queue_dir(QUEUE_DIR)
             if qdir is None:  # the pass itself still ran; only the requeue is refused

@@ -569,7 +569,10 @@ and reviewers that failed (retried after an hour). Usage limits belong to an
 agent, not to a PR, so they are kept apart in `agent-limits.json`; the per-PR
 `retry_not_before_*` times of an older version are moved there when the state is
 read. A pass runs at most 3 reviews, so a backlog of open PRs cannot start a
-burst of model runs. `--baseline` marks the commits open at install time as
+burst of model runs. A pass tries every repository and PR even after a
+failure, saves its state, and then reports the failure through its exit code
+(2), so launchd and anyone running it by hand can tell it apart from a clean
+pass. `--baseline` marks the commits open at install time as
 seen, for starting from now instead of reviewing old PRs.
 
 PRs opened by `openclaw-ops-assist[bot]` and `dependabot[bot]` are skipped
