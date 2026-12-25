@@ -3053,13 +3053,16 @@ def save_watch_state(state):
 
 
 STATE_KEY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+@[0-9a-f]{7,40}$")
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# the only labels that change who wrote a PR or who reviews it
+ROUTING_LABELS = tuple(f"{kind}:{a}" for kind in ("agent", "review") for a in AGENTS)
 
 
 def state_entry_problem(key, entry, now):
     """Why one watch-state entry can't be used, or None. Entries look like
     "owner/repo#12@0123456789": {"skipped": "<why>", "baseline": true, "failed_claude": <unix time>,
-    "failures_claude": <failed reviews in a row>}. An older
-    version also wrote "retry_not_before_codex": <unix time>, which adopt_old_holds takes out."""
+    "failures_claude": <failed reviews in a row>, "done": {"head": "<full commit>", "labels": [<routing labels>]}}.
+    An older version also wrote "retry_not_before_codex": <unix time>, which adopt_old_holds takes out."""
     if not STATE_KEY.match(key):
         return "key is not owner/repo#number@commit"
     if not isinstance(entry, dict):
@@ -3068,6 +3071,12 @@ def state_entry_problem(key, entry, now):
         if k == "skipped":
             if not isinstance(v, str):
                 return "skipped is not a string"
+        elif k == "done":
+            if not (isinstance(v, dict) and set(v) == {"head", "labels"}
+                    and isinstance(v["head"], str) and FULL_SHA.fullmatch(v["head"])
+                    and isinstance(v["labels"], list) and all(l in ROUTING_LABELS for l in v["labels"])
+                    and v["labels"] == sorted(set(v["labels"]))):
+                return "done is not a head commit with sorted routing labels"
         elif k == "baseline":
             if v is not True:
                 return "baseline is not true"
@@ -3164,10 +3173,15 @@ def author_login(author):
     return f"{login[4:]}[bot]" if login.startswith("app/") else login
 
 
+def routing_labels(labels):
+    """The ROUTING_LABELS among a PR's labels, lowercased and sorted."""
+    names = {(l.get("name") or "").lower() for l in labels if isinstance(l, dict)}
+    return sorted(names.intersection(ROUTING_LABELS))
+
+
 def asks_for_review(labels):
     """True when a label names an author or a reviewer, which overrides an author skip or a remembered one."""
-    names = {(l.get("name") or "").lower() for l in labels if isinstance(l, dict)}
-    return any(f"agent:{a}" in names or f"review:{a}" in names for a in AGENTS)
+    return bool(routing_labels(labels))
 
 
 def note_lock_held(queue):
@@ -3287,7 +3301,8 @@ def watch_pr(repo, p, state, seen, ctx):
     """The watcher's decision for one PR. p has number, isDraft and headRefOid, plus state when it comes from
     `gh pr view`, and author and labels when the caller asked for them. With those, a PR opened by an account in
     ctx["skip_authors"], or one already skipped on this commit, is passed over without reading it again unless
-    a label asks for a review. A review owed by an agent that is off is run by the other one. Returns "done" when nothing is left to do on this commit, "limit" when a review only waits
+    a label asks for a review. A PR with a done marker for this head and these routing labels is not read again.
+    A review owed by an agent that is off is run by the other one. Returns "done" when nothing is left to do on this commit, "limit" when a review only waits
     because this run used up its limit, "later" when a review waits out the retry delay after a failure, needs
     a reviewer bot that is not registered or not installed, or both agents are off, and "failed" when the PR could not be read or a
     review failed. With several reviewers the worst one wins."""
@@ -3300,6 +3315,9 @@ def watch_pr(repo, p, state, seen, ctx):
         raise ValueError("the PR has no usable number or head commit")
     # only once everything needed from p is known to be there: an error after this would lose the counts
     moved = take_failure_counts(state, key)
+    for other, old in state.items():   # a done marker holds only while its commit is the head
+        if other != key and other.startswith(f"{repo}#{n}@"):
+            old.pop("done", None)
     if draft:
         # a full pass prunes what it did not see, so a draft with a count keeps an entry
         entry = {**state.get(key, {}), **moved}
@@ -3315,6 +3333,10 @@ def watch_pr(repo, p, state, seen, ctx):
     if entry.get("baseline"):
         return "done"
     labels = p.get("labels")
+    finished = entry.pop("done", None)
+    if finished and isinstance(labels, list) and finished == {"head": sha, "labels": routing_labels(labels)}:
+        entry["done"] = finished
+        return "done"  # every required review of this commit was read from GitHub: nothing left to read
     if not (isinstance(labels, list) and asks_for_review(labels)):
         login = author_login(p.get("author"))
         if login and login in ctx.get("skip_authors", ()):
@@ -3325,7 +3347,7 @@ def watch_pr(repo, p, state, seen, ctx):
             return "done"  # same commit, still no label naming an author or reviewer: nothing new to read
     try:
         # labels are read even for a PR skipped before: a label added later, on the same commit, starts its review
-        pr = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json", "labels,commits"]))
+        pr = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json", "headRefOid,labels,commits"]))
         author, why = detect_author(pr)
         reviewers, _ = choose_reviewers(author, [l["name"] for l in pr["labels"]])
         if not reviewers:
@@ -3335,12 +3357,16 @@ def watch_pr(repo, p, state, seen, ctx):
             entry["skipped"] = why
             return "done"
         entry.pop("skipped", None)
+        # a push since the listing means these reviewers were chosen for another commit: they can't finish this one
+        marker = {"head": sha, "labels": routing_labels(pr["labels"])} if pr.get("headRefOid") == sha else None
         todo = [r for r in reviewers if r not in reviewed_by(repo, n, sha, ctx["slugs"])]
     except (SystemExit, Exception) as e:
         note_config_problem(e)
         log(f"{key}: could not read the PR ({type(e).__name__}); will retry")
         return "failed"
-    result, rank = "done", RESULT_RANK
+    if marker and not todo:
+        entry["done"] = marker
+    result, rank, posted = "done", RESULT_RANK, False
     off = agents_off(ctx.get("agents_off"))
     runs, waiting = plan_reviews(todo, off)
     if waiting:
@@ -3374,6 +3400,7 @@ def watch_pr(repo, p, state, seen, ctx):
             if cmd_review(str(n), repo, mode="post", only=covers, off=off) == 3:
                 ctx["runs"] -= 1  # no reviewer started and nothing was posted
             else:
+                posted = True
                 entry.pop(f"failures_{r}", None)
         except (SystemExit, Exception) as e:
             note_config_problem(e)
@@ -3400,6 +3427,15 @@ def watch_pr(repo, p, state, seen, ctx):
                                     "failures": failures, "commit": sha[:10]})
             log(f"{key}: {r} review failed ({type(e).__name__}); retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
+    if marker and posted and result == "done":
+        # cmd_review reads the PR again, so it may have reviewed another commit or for other labels: only the
+        # reviews GitHub now shows for this commit can finish it
+        try:
+            if set(reviewers) <= reviewed_by(repo, n, sha, ctx["slugs"]):
+                entry["done"] = marker
+        except (SystemExit, Exception) as e:
+            note_config_problem(e)
+            log(f"{key}: could not read the reviews back ({type(e).__name__}); will check again")
     return result
 
 

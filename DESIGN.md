@@ -460,7 +460,11 @@ review and one is off, one run covers both, since two runs of the same agent on
 one commit add little. When Claude had already posted its own review of a commit
 and Codex's is still owed, Claude does run again as the stand-in: the line in
 the review is what tells the watcher and other tools that Codex's turn is
-covered. The stand-in runs under its own bot's token, sandbox, retry delay and
+covered. The done marker under [Reviews as PRs come in](#reviews-as-prs-come-in)
+follows the same rule through the footers: a stand-in review finishes the
+commit for both agents, so the returning agent reviews only the next head,
+while the stand-in agent's own normal review does not finish a commit whose
+other review is still owed. The stand-in runs under its own bot's token, sandbox, retry delay and
 per-pass limit. With both agents off the review waits.
 
 Codex's sandbox settings skip the user's Codex config, which would also drop
@@ -563,9 +567,27 @@ Each pass looks at open, non-draft PRs on every repository the Apps are
 installed on, and reviews each new head commit once with the agent the routing
 rules pick. Whether a commit was already reviewed comes from the
 "Reviewed commit" footer in the bots' own reviews, so a lost state file never
-causes duplicate reviews. The state file only remembers PRs it skipped as
-unclear (so they are logged once; their labels are still read on every run)
-and reviewers that failed (retried after an hour). It also counts each agent's
+causes duplicate reviews. The state file remembers PRs marked by
+`--baseline`, PRs it skipped (as unclear, so they are logged once, or by
+author), finished commits, and reviewers that failed (retried after an hour).
+
+Reading the labels, commits and reviews of every open PR on every pass is
+wasted on a finished one, so its entry gets a done marker: the full head commit
+and the `agent:*` and `review:*` labels of the read that chose the reviewers.
+The marker is a cache, written only when GitHub's review footers cover every
+required reviewer of that head, never because a review run returned normally:
+the run reads the PR again and may see another head or other labels. The read
+that chose the reviewers must show the listed head too, or a push between the
+two reads could finish a commit with another commit's reviewers. After
+posting, the watcher reads the reviews back, and if that fails or does not show
+the review yet, the next pass checks again. While the listing shows the same
+head and labels, the PR is not read; when either differs, the marker is removed
+and the PR is handled as usual. Other labels can't change who reviews, so they
+don't count. A listing without labels can't be compared, so it never skips. A
+queue run keeps older entries, so seeing a new head also removes their
+markers.
+
+It also counts each agent's
 failed reviews in a row on a PR, and the third one sends one alert, so a review
 that keeps failing does not retry hourly without anyone knowing. The count
 follows the PR rather than the commit: a PR that gets a new push between retries

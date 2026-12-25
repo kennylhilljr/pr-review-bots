@@ -275,7 +275,8 @@ class StandIn(Isolated):
         self.sha[3] = "d" * 40
         self.watch()   # a later process remembers the limit
         self.assertEqual(self.ran[3:], ["claude"])
-        self.assertEqual(json.loads(prbot.WATCH_STATE.read_text())["o/r#3@" + "d" * 10], {})
+        self.assertEqual(json.loads(prbot.WATCH_STATE.read_text())["o/r#3@" + "d" * 10],
+                         {"done": {"head": "d" * 40, "labels": []}})
 
     def test_the_stand_in_counts_against_the_pass_limit(self):
         self.limited = {"codex"}
@@ -431,7 +432,8 @@ class StandIn(Isolated):
         self.assertNotIn("dropping entry", log)
         self.assertEqual(self.ran, ["claude"])
         self.assertEqual(json.loads(prbot.agent_limits_path().read_text()), {"codex": RESET})
-        self.assertEqual(json.loads(prbot.WATCH_STATE.read_text())["o/r#3@" + "c" * 10], {"failed_codex": NOW - 60})
+        self.assertEqual(json.loads(prbot.WATCH_STATE.read_text())["o/r#3@" + "c" * 10],
+                         {"failed_codex": NOW - 60, "done": {"head": "c" * 40, "labels": []}})
 
 
 class ReviewerCommands(unittest.TestCase):
