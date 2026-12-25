@@ -594,9 +594,15 @@ follows the PR rather than the commit: a PR that gets a new push between retries
 would otherwise start from zero every time and never reach three. When the
 watcher first sees a new head, it moves the counts out of the PR's older
 entries, so an old entry a queue run keeps cannot bring back a count that was
-reset. A draft with a count keeps an entry through a full pass. Reviews run by
-hand are not counted, and neither is a failed read of the PR or its diff, because
-no reviewer had started. Such a read also gives its place in the run's
+reset. A draft with a count keeps an entry through a full pass. A failed review
+run by hand is not counted, but a successful one clears the count once the
+watcher sees it: running the review by hand is a natural answer to the alert, and
+a count left at three or more would never alert again. So the watcher also clears
+an agent's count when it reads a review of the current head that the agent posted
+itself; a stand-in's review does not clear the covered agent's count, since that
+agent has not succeeded. Only the current head's reviews are read, so a push
+before the watcher's next read leaves the count as it was. A failed read of the
+PR or its diff is not counted either, because no reviewer had started. Such a read also gives its place in the run's
 review limit back. Otherwise one PR whose diff can never be read would take the
 only place on every relaunch, and a sweep would stay in the queue forever. Usage limits belong to an
 agent, not to a PR, so they are kept apart in `agent-limits.json`; the per-PR
