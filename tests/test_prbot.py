@@ -3099,6 +3099,7 @@ class QueueRejectionAlerts(unittest.TestCase):
         reason, detail = self.alerts[0]
         self.assertEqual(reason, problem)
         self.assertEqual((detail["file"], detail.get("repo"), detail.get("number")), (name, repo, number))
+        self.assertNotIn("queued_as", detail)  # only there when the move had to rename the file
         self.assertIn(why, detail["why"])
         self.assertEqual(detail["moved_to"], "queue-rejected")
         self.assertNotIn(self.tmp.name, json.dumps(self.alerts))  # names only, never absolute paths
@@ -3114,7 +3115,33 @@ class QueueRejectionAlerts(unittest.TestCase):
     def test_malformed_event(self):
         path = self.event("two")
         self.run_queue()
-        self.one_alert(path.name, "queue file rejected: not a queue event", "not a pull_request event")
+        self.one_alert(path.name, "queue file rejected: not a queue event", "not a pull_request event", "o/r")
+
+    def test_malformed_event_keeps_each_identifier_that_is_valid(self):
+        for body, repo, number in (({"kind": "pull_request", "repo": "o/r", "number": "two"}, "o/r", None),
+                                   ({"kind": "pull_request", "repo": "/Users/x/y", "number": 7}, None, 7),
+                                   ({"kind": "pull_request", "repo": "o/r", "number": True}, "o/r", None),
+                                   ({"kind": "pull_request", "repo": ["o/r"], "number": 0}, None, None),
+                                   ({"kind": "issues", "repo": "o/r", "number": 7}, "o/r", None),  # not a PR number
+                                   (["o/r", 7], None, None)):
+            with self.subTest(body=body):
+                (self.queue / "odd.json").write_text(json.dumps(body))
+                self.assertEqual(self.run_queue()[0], 0)
+                self.one_alert("odd.json", "queue file rejected: not a queue event", "not a pull_request event",
+                               repo, number)
+
+    def test_alert_names_the_file_as_stored_after_a_name_collision(self):
+        rejected = prbot.queue_sibling(self.queue, "rejected")
+        rejected.mkdir()
+        given_up = self.event(9, attempts=prbot.MAX_ATTEMPTS - 1)
+        for name in ("bad.json", given_up.name):
+            (rejected / name).write_text("older evidence")
+        self.age(self.queue / "bad.json", "{bad")
+        self.run_queue()
+        self.assertEqual([(d["file"], d["queued_as"]) for _, d in self.alerts],
+                         [("bad-1.json", "bad.json"), (f"{given_up.stem}-1.json", given_up.name)])
+        for _, d in self.alerts:
+            self.assertNotEqual((rejected / d["file"]).read_text(), "older evidence")
 
     def test_entry_that_is_not_an_event_file(self):
         for name, make, why in ((".DS_Store", lambda p: p.write_text("x"), "not an event file"),

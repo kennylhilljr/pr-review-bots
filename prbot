@@ -3559,6 +3559,23 @@ def parse_queue_event(path):
     return "pull_request", repo, n
 
 
+def malformed_event_ids(path):
+    """(repo, PR number) from an event parse_queue_event refused, each None unless valid on its own. Only for
+    naming the event in an alert, never for handling it."""
+    try:
+        ev = json.loads(path.read_text())
+    except (OSError, ValueError):   # gone or changed since it was parsed
+        return None, None
+    if not isinstance(ev, dict):
+        return None, None
+    repo, n = ev.get("repo"), ev.get("number")
+    if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+        repo = None
+    if ev.get("kind") != "pull_request" or isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        n = None
+    return repo, n
+
+
 def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
     """Handle each PR named in the event queue once, with the same decisions as a full pass. launchd relaunches
     the job for as long as the directory has anything in it, so only PRs held back by this run's limit stay (each
@@ -3588,9 +3605,10 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
         """The one way into <queue>-rejected: one alert for each file that was really moved. A dry run never gets
         here, and a file gone before the move raises out of move_into. Names only, never absolute paths."""
         def move():
-            move_into(path, rejected, data)
-            known = {k: v for k, v in (("repo", repo), ("number", number)) if v is not None}
-            openclaw_attention(problem, {"file": path.name, "why": why, **known, "moved_to": rejected.name})
+            stored = move_into(path, rejected, data).name   # renamed when an older rejected file has the name
+            known = {k: v for k, v in (("queued_as", path.name if stored != path.name else None),
+                                       ("repo", repo), ("number", number)) if v is not None}
+            openclaw_attention(problem, {"file": stored, "why": why, **known, "moved_to": rejected.name})
         act(f"move to {rejected}", path, why, move)
 
     def reject(path, why, problem, repo=None, number=None):
@@ -3636,7 +3654,8 @@ def cmd_watch_queue(qdir, dry_run=False, limit=WATCH_LIMIT, baseline=False):
             reject(path, f"not valid JSON, written {age:.0f}s ago", "not valid JSON")
             continue
         if ev is None:
-            reject(path, "not a pull_request event with a valid repo and number, nor a sweep", "not a queue event")
+            reject(path, "not a pull_request event with a valid repo and number, nor a sweep", "not a queue event",
+                   *malformed_event_ids(path))
         else:
             (sweeps if ev[0] == "sweep" else events).append((path, ev))
     if not events and not sweeps:
