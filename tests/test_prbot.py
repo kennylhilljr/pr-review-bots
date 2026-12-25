@@ -1921,7 +1921,9 @@ class Watch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = {k: getattr(prbot, k) for k in ("installed_repos", "gh_read", "cmd_review", "load_config", "WATCH_STATE",
-                                                       "QUEUE_DIR")}
+                                                       "QUEUE_DIR", "openclaw_attention")}
+        self.alerts = []  # (reason, detail); no test here may load the real OpenClaw runtime
+        prbot.openclaw_attention = lambda reason, detail: self.alerts.append((reason, detail)) or True
         prbot.WATCH_STATE = Path(self.tmp.name, "watch-state.json")
         prbot.QUEUE_DIR = Path(self.tmp.name, "queue")
         Path(self.tmp.name, prbot.QUEUE_MARKER).write_text("")  # the event router's marker next to the queue
@@ -3078,6 +3080,136 @@ class WatchQueue(unittest.TestCase):
             code, log = self.run_queue(limit=5)
         self.assertEqual((code, self.runs, self.left()), (0, [], [keep]))
         self.assertIn("another watch run holds the lock", log)
+
+
+class QueueRejectionAlerts(unittest.TestCase):
+    """Issue 73: every file the queue rejects sends one alert. Borrows the WatchQueue fixture, not its tests."""
+    SHA, VIEW, LIST_EXTRA, CLOSED = WatchQueue.SHA, WatchQueue.VIEW, WatchQueue.LIST_EXTRA, WatchQueue.CLOSED
+    setUp, tearDown, fake_gh = WatchQueue.setUp, WatchQueue.tearDown, WatchQueue.fake_gh
+    event, run_queue, left = WatchQueue.event, WatchQueue.run_queue, WatchQueue.left
+    names, age = WatchQueue.names, WatchQueue.age
+
+    def sweep(self, repo, **extra):
+        path = self.queue / "sweep-20261103T150000000Z-3fa9c1.json"
+        path.write_text(json.dumps({"kind": "sweep", "repo": repo, **extra}))
+        return path
+
+    def one_alert(self, name, problem, why, repo=None, number=None):
+        self.assertEqual(len(self.alerts), 1, self.alerts)
+        reason, detail = self.alerts[0]
+        self.assertEqual(reason, problem)
+        self.assertEqual((detail["file"], detail.get("repo"), detail.get("number")), (name, repo, number))
+        self.assertIn(why, detail["why"])
+        self.assertEqual(detail["moved_to"], "queue-rejected")
+        self.assertNotIn(self.tmp.name, json.dumps(self.alerts))  # names only, never absolute paths
+        self.assertEqual((self.left(), len(self.names("rejected"))), ([], 1))
+        self.alerts.clear()
+        shutil.rmtree(prbot.queue_sibling(self.queue, "rejected"))
+
+    def test_settled_bad_json(self):
+        path = self.age(self.queue / "bad.json", "{bad")
+        self.assertEqual(self.run_queue()[0], 0)
+        self.one_alert(path.name, "queue file rejected: not valid JSON", "not valid JSON, written")
+
+    def test_malformed_event(self):
+        path = self.event("two")
+        self.run_queue()
+        self.one_alert(path.name, "queue file rejected: not a queue event", "not a pull_request event")
+
+    def test_entry_that_is_not_an_event_file(self):
+        for name, make, why in ((".DS_Store", lambda p: p.write_text("x"), "not an event file"),
+                                ("subdir", Path.mkdir, "a directory")):
+            with self.subTest(name=name):
+                make(self.queue / name)
+                self.run_queue()
+                self.one_alert(name, "queue file rejected: not an event file", why)
+
+    def test_event_for_an_uncovered_repository(self):
+        path = self.event(7, repo="o/other")
+        self.run_queue()
+        self.one_alert(path.name, "queue file rejected: repository not covered", "event for o/other", "o/other", 7)
+
+    def test_sweep_of_an_uncovered_repository(self):
+        path = self.sweep("o/other")
+        self.run_queue()
+        self.one_alert(path.name, "queue file rejected: repository not covered", "sweep of o/other", "o/other")
+
+    def test_given_up_after_max_attempts(self):
+        path = self.event(9, attempts=prbot.MAX_ATTEMPTS - 1)  # PR 9 can't be read
+        self.assertEqual(self.run_queue()[0], 2)
+        self.one_alert(path.name, f"queue file given up after {prbot.MAX_ATTEMPTS} attempts",
+                       f"o/r#9 failed; giving up after {prbot.MAX_ATTEMPTS} attempts", "o/r", 9)
+
+    def test_given_up_when_the_repository_lookup_fails(self):
+        self.addCleanup(setattr, prbot, "watch_setup", prbot.watch_setup)
+        prbot.watch_setup = lambda *a: prbot.die("HTTP 502")
+        for make, repo, number in ((lambda: self.event(2, attempts=prbot.MAX_ATTEMPTS - 1), "o/r", 2),
+                                   (lambda: self.sweep(None, attempts=prbot.MAX_ATTEMPTS - 1), None, None)):
+            with self.subTest(number=number):
+                path = make()
+                self.assertEqual(self.run_queue()[0], 2)
+                self.one_alert(path.name, f"queue file given up after {prbot.MAX_ATTEMPTS} attempts",
+                               "repository lookup failed", repo, number)
+
+    def test_given_up_sweep(self):
+        real = self.fake_gh
+
+        def gh(args):
+            if args[:2] == ["pr", "list"]:
+                prbot.die("HTTP 502")
+            return real(args)
+        prbot.gh_read = gh
+        path = self.sweep("o/r", attempts=prbot.MAX_ATTEMPTS - 1)
+        self.assertEqual(self.run_queue()[0], 2)
+        self.one_alert(path.name, f"queue file given up after {prbot.MAX_ATTEMPTS} attempts",
+                       "sweep failed or was incomplete", "o/r")
+
+    def test_no_alert_for_a_deferral_a_settling_file_or_a_deleted_one(self):
+        self.event(9)                                    # deferred
+        (self.queue / "young.json").write_text("{bad")   # still settling
+        self.event(3)                                    # already reviewed, so deleted
+        self.run_queue()
+        self.assertEqual((self.alerts, self.left(), self.names("rejected")), ([], ["young.json"], []))
+        self.assertEqual(len(self.names("deferred")), 1)
+
+    def test_dry_run_sends_none(self):
+        self.age(self.queue / "bad.json", "{bad")
+        (self.queue / ".DS_Store").write_text("x")
+        self.event(7, repo="o/other")
+        self.event(9, attempts=prbot.MAX_ATTEMPTS - 1)
+        before = self.left()
+        self.run_queue(dry_run=True)
+        self.assertEqual((self.alerts, self.left()), ([], before))
+
+    def test_no_alert_for_a_file_that_vanishes_before_the_move(self):
+        self.age(self.queue / "bad.json", "{bad")
+        self.event(9, attempts=prbot.MAX_ATTEMPTS - 1)
+        real_move = prbot.move_into
+
+        def vanish(path, *args):
+            path.unlink()
+            return real_move(path, *args)
+        with mock.patch.object(prbot, "move_into", vanish):
+            self.run_queue()
+        self.assertEqual((self.alerts, self.left(), self.names("rejected")), ([], [], []))
+
+    def test_failed_delivery_keeps_one_line_each_and_the_run_goes_on(self):
+        prbot.openclaw_attention = self.saved["openclaw_attention"]
+        for name, value in (("OPENCLAW_RUNTIME", Path(self.tmp.name, "no-runtime")),
+                            ("OPENCLAW_EVENTS", Path(self.tmp.name, "openclaw-events.jsonl"))):
+            patcher = mock.patch.object(prbot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.age(self.queue / "bad.json", "{bad")
+        (self.queue / ".DS_Store").write_text("x")
+        self.event(9, attempts=prbot.MAX_ATTEMPTS - 1)
+        self.event(5)
+        code, _ = self.run_queue(limit=5)
+        self.assertEqual((code, self.runs, self.left()), (2, [(5, "claude")], []))
+        lines = Path(self.tmp.name, "lost-alerts.jsonl").read_text().splitlines()
+        rejected = self.names("rejected")
+        self.assertEqual(sorted(json.loads(line)["detail"]["file"] for line in lines), rejected)
+        self.assertEqual(len(rejected), 3)
 
 
 class ReviewTimeout(unittest.TestCase):
