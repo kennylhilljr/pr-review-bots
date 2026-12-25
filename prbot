@@ -2394,18 +2394,15 @@ UNSAFE_IN_PROMPT = re.compile("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\\ud800-\\udfff
 
 
 def _read_issue_json(args, parse):
-    """parse(the JSON of a gh read), or (None, one line saying why) when the read or its shape is bad. gh_read's
-    own message is caught so a failure prints one line."""
-    said = io.StringIO()
+    """parse(the JSON of a gh read), or (None, one line saying why) when the read or its shape is bad. The line is
+    prbot's own words: gh's error could repeat issue text, and the watcher's log is a file on disk. It names the
+    command to run by hand instead."""
     try:
-        with contextlib.redirect_stderr(said):
+        with contextlib.redirect_stderr(io.StringIO()):   # gh_read prints gh's error
             out = gh_read(args)
         return parse(json.loads(out)), None
-    except SystemExit:
-        lines = said.getvalue().strip().splitlines()
-        return None, UNSAFE_IN_PROMPT.sub("", lines[0].removeprefix("prbot: "))[:200] if lines else "gh failed"
-    except OSError as e:
-        return None, f"gh could not run: {e}"
+    except (SystemExit, OSError):
+        return None, f"gh failed; to see why, run: {shlex.join(['gh'] + args)}"
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None, "gh returned an unexpected reply"
 

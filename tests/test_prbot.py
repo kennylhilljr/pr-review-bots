@@ -3225,6 +3225,7 @@ class LinkedIssues(unittest.TestCase):
         self.limited = set()
         self.pr = {"number": 20, "title": "T", "url": "https://github.com/Own/Repo/pull/20", "headRefOid": "a" * 40,
                    "labels": [], "commits": []}
+        self.real_gh_read = prbot.gh_read
         for name, value in (("gh_read", self.gh_read), ("run_reviewer_cli", self.cli), ("load_config", lambda: {}),
                             ("bot_config", lambda bot: {"slug": bot}), ("repo_from_git", lambda: None),
                             ("detect_author", lambda pr: (None, "test")), ("LIMITS_NOTED", {}),
@@ -3347,6 +3348,32 @@ class LinkedIssues(unittest.TestCase):
                 self.assertNotIn("secret words", prompt + self.err)
                 self.assertEqual(self.err.count("\n"), 1, self.err)
                 self.assertIn("#6", self.err)
+
+    def test_failed_reads_never_repeat_what_gh_said(self):
+        # the real gh_read, so the text takes the path gh's own stderr takes
+        secret = "confidential issue text"
+        for failure in (subprocess.CompletedProcess([], 1, "", f"GraphQL: failed to decode body: {secret}\n"),
+                        OSError(secret)):
+            for failing in ("pr", "issue"):
+                def run(argv, **kw):
+                    if isinstance(failure, OSError):
+                        raise failure
+                    return failure
+
+                def gh_read(args):
+                    if args[0] == failing and args[-1] in ("closingIssuesReferences", "number,title,body"):
+                        with mock.patch.object(prbot.subprocess, "run", run), \
+                             mock.patch.object(prbot, "_real_gh", lambda: "gh"):
+                            return self.real_gh_read(args)
+                    return self.gh_read(args)
+                with self.subTest(failure=failure, failing=failing), mock.patch.object(prbot, "gh_read", gh_read):
+                    prompt = self.review()
+                    self.assertIn("could not be read", prompt)
+                    self.assertNotIn(secret, prompt)
+                    self.assertNotIn(secret, self.err)
+                    self.assertEqual(self.err.count("\n"), 1, self.err)
+                    # the line names the command that shows the reason
+                    self.assertIn(f"gh {failing} view", self.err)
 
     def test_empty_or_null_body(self):
         for body in ("", None):

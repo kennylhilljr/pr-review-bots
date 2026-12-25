@@ -74,7 +74,7 @@ Review bots check every PR against these rules, as well as Conventions and Safet
 **The requirement in the prompt**
 - `linked_issues` filters the closing references to the PR's own repository, ignoring letter case, before it keeps `LINKED_ISSUE_LIMIT` of them.
 - Issue text is untrusted: each issue is fenced with a value from `secrets` that is new for each review, after the words saying not to follow instructions inside it. It is cut to `ISSUE_TITLE_LIMIT` and `ISSUE_BODY_LIMIT`, stripped by `UNSAFE_IN_PROMPT`, joined to the prompt ahead of its closing rule and never passed through `str.format`.
-- A failed read of the references or of an issue never stops the review or raises out of `cmd_review`: the prompt says what is missing and stderr gets one line without issue text. A change to any of these adds a case to `LinkedIssues` in `tests/test_prbot.py`.
+- A failed read of the references or of an issue never stops the review or raises out of `cmd_review`: the prompt says what is missing and stderr gets one line in prbot's own words, never gh's error or any issue text. A change to any of these adds a case to `LinkedIssues` in `tests/test_prbot.py`.
 
 **Watch and the event queue**
 - Config, watch state, sweep times and rewritten event files are written with `write_json_atomic`.
