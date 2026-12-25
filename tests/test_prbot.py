@@ -3441,6 +3441,77 @@ class FailureStreak(unittest.TestCase):
             self.run_pass()
         self.assertEqual((self.alerts, self.counts()), ([], {self.KEY: {"failures_claude": 1}}))
 
+    def real_review(self, on_read):
+        """Run the real cmd_review. on_read(args) answers its own `pr view` and `pr diff`; None means as usual."""
+        prbot.cmd_review = self.saved["cmd_review"]
+
+        def gh(args):
+            if args[:2] == ["pr", "diff"] or (args[:2] == ["pr", "view"] and "title" in args[-1]):
+                answer = on_read(args[1])
+                if answer is not None:
+                    return answer
+                if args[1] == "diff":
+                    return "diff --git a/x b/x"
+                return json.dumps({**self.VIEW[2], "number": 2, "title": "t", "headRefOid": self.SHA[2],
+                                   "url": "https://github.com/o/r/pull/2"})
+            return self.fake_gh(args)
+        prbot.gh_read = gh
+        for name, value in (("run_review", mock.Mock(side_effect=SystemExit(2))),
+                            ("linked_issues", lambda *a: "")):
+            patcher = mock.patch.object(prbot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return prbot.run_review
+
+    def test_failed_reads_inside_the_review_do_not_count(self):
+        self.run_pass()
+        self.run_pass()
+        before = self.state()
+        broken = None
+        reviewer = self.real_review(lambda what: prbot.die("HTTP 502") if what == broken else
+                                    "not json" if (broken, what) == ("json", "view") else None)
+        for broken in ("view", "json", "diff"):
+            with self.subTest(broken):
+                log = self.run_pass()
+                self.assertIn("could not read the PR", log)
+                self.assertEqual((self.state(), self.alerts), (before, []))
+                self.queue_pass()   # still a failure: the event is deferred, not dropped
+                deferred = prbot.queue_sibling(Path(self.tmp.name, "queue"), "deferred")
+                self.assertEqual(len(list(deferred.iterdir())), 1)
+                self.assertEqual((self.state(), self.alerts), (before, []))
+        reviewer.assert_not_called()
+        broken = None   # the reviewer itself fails: that is the third failure
+        self.run_pass()
+        reviewer.assert_called_once()
+        self.assertEqual(len(self.alerts), 1)
+
+    def test_routing_that_changes_before_the_review_is_not_a_success(self):
+        self.VIEW = {2: {**PR15, "labels": [{"name": "review:claude"}]}}
+        self.run_pass()
+        self.run_pass()
+        now_codex = json.dumps({**PR15, "labels": [{"name": "review:codex"}], "number": 2, "title": "t",
+                                "headRefOid": self.SHA[2], "url": "https://github.com/o/r/pull/2"})
+        reviewer = self.real_review(lambda what: now_codex if what == "view" else None)
+        self.run_pass()
+        reviewer.assert_not_called()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2}})
+
+    def test_malformed_pr_keeps_the_count(self):
+        self.run_pass()
+        self.run_pass()
+        good = {"number": 2, "isDraft": False, "headRefOid": "f" * 40}
+        for name, bad in (("no isDraft", {k: v for k, v in good.items() if k != "isDraft"}),
+                          ("no head", {k: v for k, v in good.items() if k != "headRefOid"}),
+                          ("empty head", {**good, "headRefOid": ""})):
+            with self.subTest(name):
+                prbot.gh_read = lambda args: json.dumps([bad])
+                self.assertIn("could not handle the PR", self.run_pass())
+                self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 2}})
+        self.SHA = {2: "f" * 40}
+        prbot.gh_read = self.fake_gh
+        self.run_pass()
+        self.assertEqual(len(self.alerts), 1)
+
     def test_old_state_file_counts_from_zero(self):
         prbot.WATCH_STATE.write_text(json.dumps({self.KEY: {"failed_claude": self.now}}))
         self.run_pass()
