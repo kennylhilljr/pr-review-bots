@@ -2175,6 +2175,187 @@ class Watch(unittest.TestCase):
             self.assertIsNone(prbot.author_login(bad))
 
 
+class WatchExitCode(unittest.TestCase):
+    """Issue 74: a full pass tries every PR and then exits 2 if a review or a listing failed. Borrows the Watch
+    fixture without inheriting from it, so its tests don't run a second time."""
+    SHA, VIEW, LIST_EXTRA = Watch.SHA, Watch.VIEW, Watch.LIST_EXTRA
+    setUp, fake_gh = Watch.setUp, Watch.fake_gh
+
+    def tearDown(self):
+        prbot.LIMITS_NOTED.clear()   # the usage-limit test records one in this process
+        Watch.tearDown(self)
+
+    def watch(self, call=None, **kw):
+        """(exit code, log, stderr) of one full pass, or of call()."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = call() if call else prbot.cmd_watch(**{"limit": 5, **kw})
+        return code, out.getvalue(), err.getvalue()
+
+    def state(self):
+        return json.loads(prbot.WATCH_STATE.read_text())
+
+    def review_raises(self, number, error):
+        def review(n, repo, mode, only, off=None):
+            self.runs.append((int(n), only[0]))
+            if int(n) == number:
+                raise error
+        prbot.cmd_review = review
+
+    def two_repos(self, listing):
+        """o/bad's listing is listing(); o/r is the usual fake repo and sorts after it."""
+        prbot.installed_repos = lambda bot: {"o/r", "o/bad"}
+        def gh(args):
+            if args[:2] == ["pr", "list"] and args[3] == "o/bad":
+                return listing()
+            return self.fake_gh(args)
+        prbot.gh_read = gh
+
+    def test_failed_review_exits_2_and_later_prs_are_reviewed(self):
+        self.review_raises(2, SystemExit(2))
+        code, log, _ = self.watch()
+        self.assertEqual((code, self.runs), (2, [(2, "claude"), (5, "claude")]))
+        self.assertIn("o/r#2@bbbbbbbbbb: claude review failed (SystemExit)", log)
+        self.assertIn("failed_claude", self.state()["o/r#2@" + "b" * 10])
+
+    def test_review_raising_an_ordinary_exception_is_a_failed_review(self):
+        self.review_raises(2, OSError("token=hunter2"))
+        code, log, err = self.watch()
+        self.assertEqual((code, self.runs), (2, [(2, "claude"), (5, "claude")]))
+        self.assertIn("o/r#2@bbbbbbbbbb: claude review failed (OSError)", log)
+        self.assertNotIn("hunter2", log + err)
+        self.assertIn("failed_claude", self.state()["o/r#2@" + "b" * 10])
+
+    def test_keyboard_interrupt_is_not_caught(self):
+        self.review_raises(2, KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.watch()
+
+    def test_failed_listing_exits_2_and_keeps_that_repos_state(self):
+        kept = {"o/bad#7@" + "7" * 10: {"baseline": True}}
+        for name, listing in (("SystemExit", lambda: prbot.die("gh pr list failed: HTTP 502")),
+                              ("JSONDecodeError", lambda: "<html>"),
+                              ("TypeError", lambda: "5")):
+            with self.subTest(name):
+                prbot.WATCH_STATE.write_text(json.dumps(kept))
+                self.runs.clear()
+                self.two_repos(listing)
+                code, log, _ = self.watch()
+                self.assertEqual((code, sorted(self.runs)), (2, [(2, "claude"), (5, "claude")]))
+                self.assertIn(f"o/bad: could not list PRs ({name})", log)
+                self.assertEqual({k: self.state()[k] for k in kept}, kept)
+
+    def test_failed_pr_read_exits_2_and_the_rest_go_on(self):
+        for name, fail in (("SystemExit", lambda: prbot.die("gh pr view failed: HTTP 502")),
+                           ("JSONDecodeError", lambda: "<html>")):
+            with self.subTest(name):
+                self.runs.clear()
+                def gh(args, fail=fail):
+                    if args[:3] == ["pr", "view", "2"]:
+                        return fail()
+                    return self.fake_gh(args)
+                prbot.gh_read = gh
+                code, log, _ = self.watch()
+                self.assertEqual((code, self.runs), (2, [(5, "claude")]))
+                self.assertIn(f"o/r#2@bbbbbbbbbb: could not read the PR ({name})", log)
+
+    def test_one_bad_pr_in_a_listing_exits_2_and_keeps_its_state(self):
+        key = "o/r#2@" + "b" * 10
+        prbot.WATCH_STATE.write_text(json.dumps({key: {"baseline": True}}))
+        def gh(args):
+            if args[:2] == ["pr", "list"]:
+                prs = json.loads(self.fake_gh(args))
+                del prs[1]["headRefOid"]   # PR 2
+                return json.dumps(prs)
+            return self.fake_gh(args)
+        prbot.gh_read = gh
+        code, log, _ = self.watch()
+        self.assertEqual((code, self.runs), (2, [(5, "claude")]))
+        self.assertIn("o/r#2: could not handle the PR (KeyError)", log)
+        self.assertEqual(self.state()[key], {"baseline": True})
+
+    def test_clean_pass_draft_and_unclear_author_exit_0(self):
+        code, log, _ = self.watch()   # 1 is a draft, 4 can't be attributed
+        self.assertEqual(code, 0)
+        self.assertIn("o/r#4@dddddddddd: skipped", log)
+
+    def test_waiting_reviews_exit_0(self):
+        code, log, _ = self.watch(limit=0)
+        self.assertEqual((code, self.runs), (0, []))
+        self.assertIn("waits for the next pass", log)
+        self.reviews_fail = True
+        self.assertEqual(self.watch()[0], 2)
+        self.runs.clear()
+        self.assertEqual((self.watch()[0], self.runs), (0, []))   # both wait out the retry delay
+
+    def test_both_agents_off_exits_0(self):
+        prbot.load_config = lambda: {"claude": {"slug": "claude-pr-gh"}, "codex": {"slug": "codex-pr-gh"},
+                                     "agents_off": {a: "2999-01-01T00:00:00+00:00" for a in prbot.AGENTS}}
+        code, log, _ = self.watch()
+        self.assertEqual((code, self.runs), (0, []))
+        self.assertIn("the review waits", log)
+
+    def test_usage_limit_stand_in_exits_0(self):
+        def review(n, repo, mode, only, off=None):
+            self.runs.append((int(n), only[0]))
+            if "claude" not in (off or {}):
+                prbot.record_usage_limit("claude", time.time() + 3600)
+                raise SystemExit(2)
+        prbot.cmd_review = review
+        code, log, _ = self.watch()
+        self.assertEqual(code, 0)
+        self.assertIn("in place of claude", log)
+
+    def test_held_lock_exits_0(self):
+        import fcntl
+        with open(prbot.WATCH_STATE.with_name("watch.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.watch()[0], 0)
+
+    def test_deferred_events_are_requeued_after_a_failure(self):
+        deferred = prbot.queue_sibling(prbot.QUEUE_DIR, "deferred")
+        deferred.mkdir()
+        (deferred / "e.json").write_text("{}")
+        self.review_raises(2, OSError())
+        self.assertEqual(self.watch()[0], 2)
+        self.assertTrue(prbot.WATCH_STATE.exists())
+        self.assertTrue((prbot.QUEUE_DIR / "e.json").exists())
+
+    def test_main_returns_the_same_code(self):
+        self.assertEqual(self.watch(lambda: prbot.main(["watch"]))[0], 0)
+        self.SHA = {**self.SHA, 2: "f" * 40}
+        self.review_raises(2, SystemExit(2))
+        self.assertEqual(self.watch(lambda: prbot.main(["watch"]))[0], 2)
+
+    def test_config_broken_during_a_run_is_reported_once(self):
+        def review(n, repo, mode, only, off=None):
+            raise prbot.ConfigError("config.json: not valid JSON; fix or remove it")
+        prbot.cmd_review = review
+        code, _, err = self.watch()
+        self.assertEqual(code, 2)
+        self.assertEqual(err.count("prbot: config.json: not valid JSON"), 1)
+
+    def test_queue_run_and_sweep_with_a_failure_exit_2(self):
+        prbot.QUEUE_DIR.mkdir()
+        self.review_raises(2, OSError())
+        for body in ({"kind": "pull_request", "repo": "o/r", "number": 2}, {"kind": "sweep", "repo": "o/r"}):
+            with self.subTest(body["kind"]):
+                prbot.WATCH_STATE.unlink(missing_ok=True)
+                (prbot.QUEUE_DIR / "e.json").write_text(json.dumps(body))
+                self.assertEqual(self.watch(queue=str(prbot.QUEUE_DIR))[0], 2)
+
+    def test_sweep_failure_does_not_hide_another_prs_limit(self):
+        prbot.QUEUE_DIR.mkdir()
+        (prbot.QUEUE_DIR / "e.json").write_text(json.dumps({"kind": "sweep", "repo": "o/r"}))
+        self.review_raises(2, OSError())
+        code, log, _ = self.watch(queue=str(prbot.QUEUE_DIR), limit=1)
+        self.assertEqual(code, 2)
+        self.assertIn("sweep is over this run's limit", log)
+        self.assertTrue((prbot.QUEUE_DIR / "e.json").exists())
+
+
 class WatchQueue(unittest.TestCase):
     """watch --from-queue over the same fake repo as Watch, plus PR 6 (closed) and PR 9 (unreadable)."""
     SHA, VIEW, LIST_EXTRA = Watch.SHA, Watch.VIEW, Watch.LIST_EXTRA
