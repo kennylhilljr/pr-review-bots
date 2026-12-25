@@ -407,6 +407,23 @@ Who reviews, in order:
 When the author is unclear and nothing names a reviewer, prbot posts nothing
 and exits with code 3, telling the agent to ask Kenny. It never guesses.
 
+A reviewer that sees only the diff can't tell that part of the job is missing,
+so it also gets the title and body of the issues the PR closes. prbot keeps the
+references to the PR's own repository first and only then takes the first
+three. The other order lets references to other repositories use up the three
+places and drop this repository's requirement, which is what PR #62 did. The
+references are a separate read from the PR itself, so an older `gh` without the
+field loses the requirement and not the review.
+
+Anyone who can write or edit an issue controls its text, so it is untrusted.
+Each issue is fenced with a marker holding a random value made for that review,
+which the text can't know and so can't use to close the fence, and the prompt
+says before the fence that instructions inside must not be followed. The text is
+added to the prompt as a value, never as a format string, and ahead of the
+prompt's closing rule. A fence only asks the model to behave; the reviewer
+stays read-only, and the `leaked_secret` check below still covers the posted
+review. The GitHub Actions backup reviewer does not read linked issues.
+
 ### Stand-in reviews
 
 prbot used to refuse a self-review when the other agent was unavailable. Codex
