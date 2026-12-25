@@ -2186,6 +2186,7 @@ class DoneMarker(unittest.TestCase):
         Watch.setUp(self)
         self.sha, self.labels, self.listing_labels = "b" * 40, [], True
         self.calls, self.reviews, self.posts = [], {}, True
+        self.routing_read = {}   # what the read that chooses the reviewers shows instead, after a push
         self.readback_fails, self.hidden, self.failing, self.during_review = False, False, False, None
         limits = mock.patch.dict(prbot.LIMITS_NOTED, clear=True)
         limits.start()
@@ -2217,7 +2218,9 @@ class DoneMarker(unittest.TestCase):
             extra = {"labels": labels} if self.listing_labels else {}
             return json.dumps([{"number": 2, "isDraft": False, "headRefOid": self.sha, **extra}])
         if args[:2] == ["pr", "view"]:
-            view = dict(PR15, labels=labels)   # codex wrote it
+            view = dict(PR15, labels=labels, headRefOid=self.sha)   # codex wrote it
+            if "state" not in args[-1] and self.routing_read:
+                view.update(self.routing_read)
             if "state" in args[-1]:
                 return json.dumps({"number": 2, "state": "OPEN", "isDraft": False, "headRefOid": self.sha,
                                    "labels": labels})
@@ -2284,6 +2287,24 @@ class DoneMarker(unittest.TestCase):
         self.during_review = push
         self.watch()
         self.assertEqual(self.state()[self.KEY], {})
+
+    def test_a_head_that_moves_before_the_routing_read_is_not_marked(self):
+        # the listing shows a commit claude wrote; the routing read already sees one codex wrote
+        by_claude = {"commits": PR18["commits"]}
+        for name, reviewed in (("already reviewed", True), ("reviewed in this pass", False)):
+            with self.subTest(name):
+                prbot.WATCH_STATE.unlink(missing_ok=True)
+                self.runs, self.reviews = [], {}
+                if reviewed:
+                    self.post("claude")   # claude's own review; codex's is still owed
+                self.routing_read = {"headRefOid": "f" * 40}
+                self.watch()
+                self.assertEqual(self.runs, [] if reviewed else [(2, "claude")])
+                self.assertEqual(self.state()[self.KEY], {})
+                self.routing_read = by_claude   # the first head is back
+                self.watch()
+                self.assertEqual(self.runs[-1:], [(2, "codex")])
+                self.assertEqual(self.marker(), {"head": "b" * 40, "labels": []})
 
     def test_labels_that_change_during_the_review_are_read_on_the_next_pass(self):
         self.during_review = lambda: self.labels.append("review:codex")

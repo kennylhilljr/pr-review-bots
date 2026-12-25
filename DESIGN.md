@@ -576,7 +576,9 @@ wasted on a finished one, so its entry gets a done marker: the full head commit
 and the `agent:*` and `review:*` labels of the read that chose the reviewers.
 The marker is a cache, written only when GitHub's review footers cover every
 required reviewer of that head, never because a review run returned normally:
-the run reads the PR again and may see another head or other labels. So after
+the run reads the PR again and may see another head or other labels. The read
+that chose the reviewers must show the listed head too, or a push between the
+two reads could finish a commit with another commit's reviewers. After
 posting, the watcher reads the reviews back, and if that fails or does not show
 the review yet, the next pass checks again. While the listing shows the same
 head and labels, the PR is not read; when either differs, the marker is removed

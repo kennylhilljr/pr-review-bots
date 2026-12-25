@@ -3347,7 +3347,7 @@ def watch_pr(repo, p, state, seen, ctx):
             return "done"  # same commit, still no label naming an author or reviewer: nothing new to read
     try:
         # labels are read even for a PR skipped before: a label added later, on the same commit, starts its review
-        pr = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json", "labels,commits"]))
+        pr = json.loads(gh_read(["pr", "view", str(n), "-R", repo, "--json", "headRefOid,labels,commits"]))
         author, why = detect_author(pr)
         reviewers, _ = choose_reviewers(author, [l["name"] for l in pr["labels"]])
         if not reviewers:
@@ -3357,13 +3357,14 @@ def watch_pr(repo, p, state, seen, ctx):
             entry["skipped"] = why
             return "done"
         entry.pop("skipped", None)
-        marker = {"head": sha, "labels": routing_labels(pr["labels"])}
+        # a push since the listing means these reviewers were chosen for another commit: they can't finish this one
+        marker = {"head": sha, "labels": routing_labels(pr["labels"])} if pr.get("headRefOid") == sha else None
         todo = [r for r in reviewers if r not in reviewed_by(repo, n, sha, ctx["slugs"])]
     except (SystemExit, Exception) as e:
         note_config_problem(e)
         log(f"{key}: could not read the PR ({type(e).__name__}); will retry")
         return "failed"
-    if not todo:
+    if marker and not todo:
         entry["done"] = marker
     result, rank, posted = "done", RESULT_RANK, False
     off = agents_off(ctx.get("agents_off"))
@@ -3426,7 +3427,7 @@ def watch_pr(repo, p, state, seen, ctx):
                                     "failures": failures, "commit": sha[:10]})
             log(f"{key}: {r} review failed ({type(e).__name__}); retrying in {RETRY_AFTER // 60} minutes")
             result = "failed"
-    if posted and result == "done":
+    if marker and posted and result == "done":
         # cmd_review reads the PR again, so it may have reviewed another commit or for other labels: only the
         # reviews GitHub now shows for this commit can finish it
         try:
