@@ -3139,21 +3139,26 @@ def installed_repos(bot):
 def reviewed_by(repo, number, sha, slugs, own=None):
     """Agents ({'claude', ...}) whose review of this exact commit is already posted, read from the review footers.
     A stand-in review counts for the agent it covers too, so that agent does not review the commit again later.
-    With a set as own, the agents that posted one of these reviews themselves are added to it."""
-    own = set() if own is None else own
+    With a dict as own, each agent that posted one of these reviews itself is added with the unix time of its
+    latest one, 0 when GitHub gives no usable time."""
+    own = {} if own is None else own
     raw = gh_read(["api", f"repos/{repo}/pulls/{number}/reviews", "--paginate",
-                   "--jq", '.[] | [.user.login, (.body // "")] | @json'])
+                   "--jq", '.[] | [.user.login, (.body // ""), .submitted_at] | @json'])
     done = set()
     for line in raw.splitlines():
-        login, body = json.loads(line)
+        login, body, *submitted = json.loads(line)
         m = REVIEWED.search(body)
         if login in slugs and m and sha.startswith(m.group(1)):
             done.add(slugs[login])
-            own.add(slugs[login])
+            try:
+                # Python 3.9's fromisoformat does not know the Z suffix
+                at = datetime.datetime.fromisoformat(re.sub(r"Z$", "+00:00", submitted[0])).timestamp()
+            except (IndexError, TypeError, ValueError, OverflowError):
+                at = 0
+            own[slugs[login]] = max(at, own.get(slugs[login], 0))
         s = STAND_IN.search(body.replace("\r\n", "\n"))
         if login in slugs and s and sha.startswith(s.group(2)):
             done.update((slugs[login], s.group(1)))
-            own.add(slugs[login])
     return done
 
 
@@ -3363,14 +3368,17 @@ def watch_pr(repo, p, state, seen, ctx):
         entry.pop("skipped", None)
         # a push since the listing means these reviewers were chosen for another commit: they can't finish this one
         marker = {"head": sha, "labels": routing_labels(pr["labels"])} if pr.get("headRefOid") == sha else None
-        own = set()
+        own = {}
         todo = [r for r in reviewers if r not in reviewed_by(repo, n, sha, ctx["slugs"], own)]
     except (SystemExit, Exception) as e:
         note_config_problem(e)
         log(f"{key}: could not read the PR ({type(e).__name__}); will retry")
         return "failed"
-    for a in own:  # a success ends the streak even when the review was run by hand
-        entry.pop(f"failures_{a}", None)
+    for a, at in own.items():
+        # a success ends the streak even when the review was run by hand, but only if it came after the last failure:
+        # an agent that reviewed this commit and now fails as the stand-in has not succeeded again
+        if at >= entry.get(f"failed_{a}", 0):
+            entry.pop(f"failures_{a}", None)
     if marker and not todo:
         entry["done"] = marker
     result, rank, posted = "done", RESULT_RANK, False

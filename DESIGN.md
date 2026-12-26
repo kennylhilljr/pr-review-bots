@@ -599,8 +599,10 @@ run by hand is not counted, but a successful one clears the count once the
 watcher sees it: running the review by hand is a natural answer to the alert, and
 a count left at three or more would never alert again. So the watcher also clears
 an agent's count when it reads a review of the current head that the agent posted
-itself; a stand-in's review does not clear the covered agent's count, since that
-agent has not succeeded. Only the current head's reviews are read, so a push
+itself after its last failure; a stand-in's review does not clear the covered
+agent's count, since that agent has not succeeded. The time matters because an
+agent that already reviewed the commit can then fail as the stand-in for the
+other one, and its older review would otherwise reset that count on every pass. Only the current head's reviews are read, so a push
 before the watcher's next read leaves the count as it was. A failed read of the
 PR or its diff is not counted either, because no reviewer had started. Such a read also gives its place in the run's
 review limit back. Otherwise one PR whose diff can never be read would take the

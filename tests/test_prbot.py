@@ -3697,10 +3697,11 @@ class FailureStreak(unittest.TestCase):
         self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 3}})
 
     def post_review(self, agent, stand_in=None):
-        """A review of PR 2's current head on GitHub, as prbot posts it."""
+        """A review of PR 2's current head on GitHub, as prbot posts it, a minute after the last pass."""
         body = prbot.review_body(agent, "cross-review", {"headRefOid": self.SHA[2]}, "Nothing to report.",
                                  stand_in=stand_in)
-        self.reviews.setdefault(2, []).append([f"{agent}-pr-gh[bot]", body])
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60))
+        self.reviews.setdefault(2, []).append([f"{agent}-pr-gh[bot]", body, at])
 
     def test_a_by_hand_success_resets_the_count_once_the_watcher_sees_it(self):
         self.VIEW = {2: PR18}   # claude wrote it, so codex reviews
@@ -3726,6 +3727,22 @@ class FailureStreak(unittest.TestCase):
         self.run_pass()
         # claude posted it, so only claude's streak ends
         self.assertEqual(self.counts(), {self.KEY: {"failures_codex": 2}})
+
+    def test_an_older_review_does_not_reset_a_failing_stand_ins_count(self):
+        """claude reviewed this commit, then fails three times standing in for codex: its first review is no new success."""
+        self.VIEW = {2: self.BOTH}
+        config = prbot.load_config()
+        prbot.load_config = lambda: {**config, "agents_off": {"codex": "2999-01-01T00:00:00+00:00"}}
+        self.post_review("claude")
+
+        def failing_stand_in(n, repo, mode, only, off=None):
+            self.assertEqual((only, sorted(off)), (["codex"], ["codex"]))   # claude runs, covering codex
+            raise SystemExit(2)
+        prbot.cmd_review = failing_stand_in
+        for _ in range(3):
+            self.run_pass()
+        self.assertEqual(self.counts(), {self.KEY: {"failures_claude": 3}})
+        self.assertEqual([d["agent"] for _, d in self.alerts], ["claude"])
 
     def test_a_failed_review_by_hand_changes_no_count(self):
         self.VIEW = {2: self.BOTH}
